@@ -37,6 +37,8 @@ def init_database():
             interests TEXT NOT NULL,
             travel_month INTEGER NOT NULL,
             start_date TEXT,
+            ai_model TEXT,
+            ai_provider TEXT,
             plan_json TEXT NOT NULL
         )
     """)
@@ -54,6 +56,18 @@ def init_database():
         cursor.execute("""
             ALTER TABLE trips
             ADD COLUMN start_date TEXT
+        """)
+
+    if "ai_model" not in columns:
+        cursor.execute("""
+            ALTER TABLE trips
+            ADD COLUMN ai_model TEXT
+        """)
+
+    if "ai_provider" not in columns:
+        cursor.execute("""
+            ALTER TABLE trips
+            ADD COLUMN ai_provider TEXT
         """)
 
     cursor.execute("""
@@ -91,9 +105,11 @@ def save_trip(
                 interests,
                 travel_month,
                 start_date,
+                ai_model,
+                ai_provider,
                 plan_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request.destination,
@@ -106,6 +122,8 @@ def save_trip(
                 ),
                 request.travel_month,
                 request.start_date.isoformat(),
+                request.ai_model,
+                request.ai_provider,
                 plan.model_dump_json()
             )
         )
@@ -177,6 +195,8 @@ def get_trip(
         ),
         "travel_month": row["travel_month"],
         "start_date": row["start_date"],
+        "ai_model": row["ai_model"],
+        "ai_provider": row["ai_provider"],
         "plan": json.loads(
             row["plan_json"]
         )

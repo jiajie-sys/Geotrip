@@ -93,7 +93,7 @@ Weather Information
         ↓
 Planning Context
         ↓
-DeepSeek LLM
+Selected Ollama / compatible LLM
 ```
 
 ---
@@ -248,7 +248,7 @@ GeoTrip 提供 Streamlit Web 界面。
                                 │
                                 ▼
                          ┌─────────────┐
-                         │ DeepSeek LLM│
+                         │ Selected LLM│
                          │  Planning   │
                          └──────┬──────┘
                                 │
@@ -281,7 +281,7 @@ RAG Retrieval              Places Retrieval
                ↓
         Prompt Construction
                ↓
-          DeepSeek LLM
+          Selected LLM
                ↓
       Structured Trip Plan
                ↓
@@ -354,7 +354,7 @@ GeoTrip stores multiple itinerary versions and compares the original and replann
 | Language | Python |
 | Backend | FastAPI |
 | Frontend | Streamlit |
-| LLM | DeepSeek |
+| LLM | DeepSeek for existing keyed installations; local Ollama selectable |
 | RAG | Sentence Transformers |
 | Vector Database | FAISS |
 | Structured Data | JSON |
@@ -532,7 +532,7 @@ This creates two complementary retrieval paths:
                        ↓
                  Prompt Context
                        ↓
-                  DeepSeek LLM
+                  Selected LLM
                        ↓
               Structured Itinerary
 ```
@@ -608,15 +608,32 @@ git clone https://github.com/jiajie-sys/Geotrip.git
 cd Geotrip
 ```
 
-### 2. Configure environment variables
+### 2. Configure the model service
 
-Create a `.env` file in the project root:
+Existing installations with `DEEPSEEK_API_KEY` in `.env` continue to use
+`deepseek-flash` by default. The sidebar lets you switch between DeepSeek Flash,
+DeepSeek V4 Pro, and installed Ollama models. The old `deepseek-chat` name is
+mapped to Flash for existing saved itineraries. Weather, place search, and the
+decision to replan run in Python before the selected model generates the itinerary.
+
+For a new local-only setup, start Ollama and copy `.env.example` to `.env`:
 
 ```env
-DEEPSEEK_API_KEY=your_deepseek_api_key
+LLM_PROVIDER=ollama
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+LLM_BASE_URL=http://127.0.0.1:11434/v1
+LLM_API_KEY=ollama
+LLM_MODEL=qwen3:8b
+LLM_TIMEOUT=180
 ```
 
-> `.env` is excluded from Git and should never be committed to the repository.
+To make DeepSeek the default explicitly, set `LLM_PROVIDER=deepseek`,
+`LLM_MODEL=deepseek-flash` (or `deepseek-v4-pro`), and `DEEPSEEK_API_KEY` in `.env`. The web interface
+reads local models from Ollama. Docker Compose reaches Ollama through
+`host.docker.internal` on Windows; the DeepSeek key remains available to the
+backend through `.env`.
+
+> `.env` is excluded from Git. Never commit a real remote-service API key.
 
 ### 3. Build containers
 

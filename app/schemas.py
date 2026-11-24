@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import List
+from typing import List, Literal, Optional
 from datetime import date
 
 class TripRequest(BaseModel):
@@ -10,6 +10,8 @@ class TripRequest(BaseModel):
     interests: List[str]
     travel_month: int = Field(ge=1, le=12)
     start_date: date
+    ai_model: Optional[str] = None
+    ai_provider: Optional[Literal["ollama", "deepseek"]] = None
 
 class DayPlan(BaseModel):
     day: int

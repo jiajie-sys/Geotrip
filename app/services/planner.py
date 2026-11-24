@@ -1,9 +1,7 @@
-import os
 import json
 import logging
 
-from dotenv import load_dotenv
-from openai import OpenAI, APIError
+from openai import APIError
 from fastapi import HTTPException
 from pydantic import ValidationError
 
@@ -16,16 +14,9 @@ from app.tools.weather import (
     should_use_weather_tool
 )
 from app.tools.places import search_places
-
-load_dotenv()
+from app.services.llm import create_chat_completion, parse_json_response, resolve_model
 
 logger = logging.getLogger(__name__)
-
-
-client = OpenAI(
-    api_key=os.getenv("DEEPSEEK_API_KEY"),
-    base_url="https://api.deepseek.com"
-)
 
 
 def build_rag_query(request: TripRequest):
@@ -140,6 +131,8 @@ def create_trip_plan(
     request: TripRequest
 ):
     feedback = ""
+    provider, model = resolve_model(request.ai_provider, request.ai_model)
+    request = request.model_copy(update={"ai_provider": provider, "ai_model": model})
 
     rag_query = build_rag_query(
         request
@@ -197,20 +190,16 @@ def create_trip_plan(
        )
 
         try:
-            response = (
-                client
-                .chat
-                .completions
-                .create(
-                    model="deepseek-chat",
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": prompt
-                        }
-                    ],
-                    temperature=0.7
-                )
+            response = create_chat_completion(
+                provider=provider,
+                model=request.ai_model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": prompt
+                    }
+                ],
+                temperature=0.7,
             )
 
             raw_content = (
@@ -226,9 +215,7 @@ def create_trip_plan(
                 raw_content
             )
 
-            data = json.loads(
-                raw_content
-            )
+            data = parse_json_response(raw_content)
 
             plan = TripPlan.model_validate(
                 data
@@ -264,13 +251,13 @@ def create_trip_plan(
 
         except APIError as error:
             logger.exception(
-                "DeepSeek API error"
+                "Model API error"
             )
 
             raise HTTPException(
                 status_code=502,
                 detail=(
-                    "DeepSeek API 调用失败："
+                    "模型 API 调用失败："
                     f"{str(error)}"
                 )
             )

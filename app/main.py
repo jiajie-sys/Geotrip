@@ -12,6 +12,7 @@ from app.schemas import (
 from app.services.planner import create_trip_plan
 from app.services.replanner import replan_trip
 from app.services.version_compare import compare_trip_plans
+from app.services.llm import DEFAULT_MODEL, DEFAULT_PROVIDER, DEEPSEEK_API_KEY, LLM_BASE_URL, list_available_models
 
 from app.database import (
     init_database,
@@ -40,6 +41,22 @@ app = FastAPI(
 def root():
     return {
         "message": "GeoTrip API is running"
+    }
+
+
+@app.get("/api/v1/models")
+def read_models():
+    try:
+        models = list_available_models()
+    except Exception:
+        models = []
+    return {
+        "base_url": LLM_BASE_URL,
+        "default_model": DEFAULT_MODEL,
+        "default_provider": DEFAULT_PROVIDER,
+        "deepseek_configured": bool(DEEPSEEK_API_KEY),
+        "deepseek_models": ["deepseek-flash", "deepseek-v4-pro"],
+        "models": models,
     }
 
 
@@ -143,7 +160,9 @@ def replan_existing_trip(
         transport=trip["transport"],
         interests=trip["interests"],
         travel_month=trip["travel_month"],
-        start_date=trip["start_date"]
+        start_date=trip["start_date"],
+        ai_model=trip.get("ai_model"),
+        ai_provider=trip.get("ai_provider")
     )
 
     original_plan = TripPlan.model_validate(

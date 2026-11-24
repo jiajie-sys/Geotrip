@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from app.schemas import TripRequest, TripPlan
 from app.prompts import build_trip_prompt
-from app.services.planner import client
+from app.services.llm import create_chat_completion, parse_json_response
 from app.rag.faiss_store import retrieve_faiss_context
 from app.tools.weather_risk import evaluate_weather_risk
 from app.database import save_trip_version
@@ -109,8 +109,9 @@ def replan_trip(
     )
 
     try:
-        response = client.chat.completions.create(
-            model="deepseek-chat",
+        response = create_chat_completion(
+            provider=request.ai_provider,
+            model=request.ai_model,
             messages=[
                 {
                     "role": "user",
@@ -132,9 +133,7 @@ def replan_trip(
             raw_content
         )
 
-        data = json.loads(
-            raw_content
-        )
+        data = parse_json_response(raw_content)
 
         new_plan = TripPlan.model_validate(
             data
@@ -162,7 +161,7 @@ def replan_trip(
 
     except APIError as error:
         logger.exception(
-            "DeepSeek API failed during replanning"
+            "Model API failed during replanning"
         )
 
         raise HTTPException(
