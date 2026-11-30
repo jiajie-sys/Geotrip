@@ -1,5 +1,6 @@
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 import app.agent.nodes as nodes
@@ -15,7 +16,9 @@ def wait_for_status(client, thread_id, expected, user_id="test-user"):
         )
         assert response.status_code == 200
         run = response.json()
-        if run["status"] == expected:
+        # Nodes publish the waiting status before AgentService flushes the
+        # graph state. Wait for that snapshot before asserting its fields.
+        if run["status"] == expected and run.get("state") is not None:
             return run
         if run["status"] == "failed":
             raise AssertionError(run.get("error"))
@@ -143,4 +146,73 @@ def test_api_interrupt_ownership_resume_and_idempotent_save(tmp_path, monkeypatc
             completed["itinerary"]["validation"],
         )
         assert repository.get_itinerary(thread_id, "test-user")["id"] == saved_id
+
+
+@pytest.fixture
+def agent_client(tmp_path, monkeypatch):
+    monkeypatch.setattr(repository, "BUSINESS_DATABASE_PATH", tmp_path / "business.db")
+    monkeypatch.setattr(agent_api, "CHECKPOINT_DATABASE_PATH", tmp_path / "checkpoints.db")
+    monkeypatch.setattr(nodes, "generate_agent_itinerary", fake_itinerary)
+    monkeypatch.setattr(nodes, "_invoke_tool", fake_tool)
+    with TestClient(agent_api.app) as client:
+        yield client
+
+
+@pytest.mark.parametrize("request_text", [None, "", " \n\t "])
+def test_structured_only_request_reaches_approval(agent_client, request_text):
+    # Reproduce the user's seven-day Beijing form, including their model choice.
+    payload = {
+        "destination": "北京", "travel_days": 7, "budget": 10000,
+        "travelers": 2, "travel_preferences": ["历史文化", "摄影", "博物馆"],
+        "constraints": {"pace": "balanced"}, "start_date": None,
+        "ai_provider": "ollama", "ai_model": "gemma4:e4b-it-q4_K_M",
+    }
+    if request_text is not None:
+        payload["original_request"] = request_text
+    response = agent_client.post(
+        "/api/v1/agent/runs", headers={"X-User-ID": "test-user"}, json=payload
+    )
+    assert response.status_code == 202, response.text
+    run = wait_for_status(agent_client, response.json()["thread_id"], "waiting_approval")
+    state = run["state"]
+    assert "北京" in state["original_request"]
+    assert "7天" in state["original_request"]
+    assert "10000元" in state["original_request"]
+    assert "2人" in state["original_request"]
+    for field, value in payload.items():
+        if field != "original_request":
+            assert state[field] == value
+    assert len(state["itinerary_draft"]["days"]) == 7
+    # Creating a task must still not bypass the user's approval.
+    assert run["itinerary"] is None
+
+
+def test_partial_structured_request_asks_for_missing_fields(agent_client):
+    response = agent_client.post(
+        "/api/v1/agent/runs",
+        headers={"X-User-ID": "test-user"},
+        json={"destination": " 北京 ", "start_date": "2027-01-02"},
+    )
+    assert response.status_code == 202
+    run = wait_for_status(agent_client, response.json()["thread_id"], "waiting_input")
+    assert set(run["interrupt"][0]["missing_fields"]) == {"travel_days", "budget"}
+    assert run["state"]["start_date"] == "2027-01-02"
+    assert run["state"]["destination"] == "北京"
+
+
+@pytest.mark.parametrize("payload", [
+    {},
+    {"original_request": " \t ", "destination": " ", "constraints": {"pace": "balanced"}},
+    {"original_request": "旅行", "travel_days": 31},
+    {"destination": "北京", "budget": -1},
+    {"destination": "北京", "original_request": "旅" * 4001},
+])
+def test_invalid_request_does_not_create_a_task(agent_client, payload):
+    response = agent_client.post(
+        "/api/v1/agent/runs", headers={"X-User-ID": "test-user"}, json=payload
+    )
+    assert response.status_code == 422
+    assert agent_client.get(
+        "/api/v1/agent/runs", headers={"X-User-ID": "test-user"}
+    ).json()["runs"] == []
 

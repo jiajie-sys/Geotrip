@@ -1,11 +1,11 @@
 from datetime import date
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class AgentRunCreate(BaseModel):
-    original_request: str = Field(min_length=2, max_length=4000)
+    original_request: str = Field(default="", max_length=4000)
     destination: Optional[str] = Field(default=None, max_length=120)
     travel_days: Optional[int] = Field(default=None, ge=1, le=30)
     budget: Optional[float] = Field(default=None, gt=0)
@@ -15,6 +15,40 @@ class AgentRunCreate(BaseModel):
     start_date: Optional[date] = None
     ai_model: Optional[str] = Field(default=None, max_length=120)
     ai_provider: Optional[Literal["ollama", "deepseek"]] = None
+
+    @field_validator("original_request", "destination")
+    @classmethod
+    def strip_request_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def normalize_request(self):
+        self.destination = self.destination or None
+        if not self.original_request:
+            if not any((
+                self.destination, self.travel_days, self.budget,
+                self.travel_preferences, self.start_date,
+            )):
+                raise ValueError("请填写旅行需求，或至少填写目的地、天数、预算等一项旅行条件")
+            # Persist a readable request for history and the Planner even when
+            # the user only fills the structured form. Missing fields still
+            # go through the Graph's existing follow-up interrupt.
+            parts = ["请规划一次旅行"]
+            if self.destination:
+                parts.append(f"目的地：{self.destination}")
+            if self.travel_days:
+                parts.append(f"天数：{self.travel_days}天")
+            if self.budget:
+                parts.append(f"总预算：{self.budget:g}元")
+            parts.append(f"人数：{self.travelers}人")
+            if self.travel_preferences:
+                parts.append("偏好：" + "、".join(self.travel_preferences))
+            if self.start_date:
+                parts.append(f"出发日期：{self.start_date.isoformat()}")
+            self.original_request = "；".join(parts)
+        elif len(self.original_request) < 2:
+            raise ValueError("旅行需求请至少填写两个字，也可以留空并填写下方旅行条件")
+        return self
 
 
 class AgentResumeRequest(BaseModel):

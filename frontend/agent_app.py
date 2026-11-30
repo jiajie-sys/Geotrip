@@ -44,6 +44,53 @@ def api_post(path: str, payload: dict, timeout: float = 15):
     return response.json()
 
 
+def request_error_message(error: requests.RequestException) -> str:
+    """Turn API validation responses into actionable form feedback."""
+    response = error.response
+    if response is None:
+        return "暂时无法连接服务，请检查后端是否运行后重试。"
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        detail = None
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, list):
+        labels = {
+            "original_request": "旅行需求", "destination": "目的地",
+            "travel_days": "旅行天数", "budget": "总预算",
+            "travelers": "旅行人数", "travel_preferences": "旅行偏好",
+            "start_date": "出发日期", "ai_model": "模型", "ai_provider": "模型服务",
+        }
+        messages = []
+        for issue in detail:
+            if not isinstance(issue, dict):
+                continue
+            location = issue.get("loc") or []
+            label = next((labels[key] for key in location if key in labels), "旅行条件")
+            kind = issue.get("type", "")
+            context = issue.get("ctx") or {}
+            if kind == "string_too_short":
+                message = f"{label}至少需要 {context.get('min_length', 2)} 个字"
+            elif kind == "string_too_long":
+                message = f"{label}不能超过 {context.get('max_length', '')} 个字"
+            elif kind == "greater_than":
+                message = f"{label}必须大于 {context.get('gt', 0)}"
+            elif kind == "greater_than_equal":
+                message = f"{label}不能小于 {context.get('ge', '')}"
+            elif kind == "less_than_equal":
+                message = f"{label}不能大于 {context.get('le', '')}"
+            elif kind == "value_error":
+                message = issue.get("msg", "").removeprefix("Value error, ")
+            else:
+                message = f"请检查{label}的填写格式"
+            if message and message not in messages:
+                messages.append(message)
+        if messages:
+            return "；".join(messages)
+    return f"服务暂时无法处理请求（HTTP {response.status_code}），请稍后重试。"
+
+
 @st.cache_data(ttl=15)
 def get_models():
     return api_get("/agent/models", timeout=5)
@@ -186,16 +233,18 @@ def render_input_form(models: dict) -> None:
         <section class="gt-glass-intro">
           <small>NEW JOURNEY</small>
           <h2>从一句想法，走向一段旅程。</h2>
-          <p>先描述你想去哪里、看什么、用多少时间。结构化条件可以提高准确度；留空的关键内容，Agent 会主动追问。</p>
+          <p>描述你的旅行想法，或直接填写下方条件。缺少目的地、天数或预算时，Agent 会继续向你询问。</p>
         </section>
         """,
         unsafe_allow_html=True,
     )
     with st.form("agent_run_form"):
         original_request = st.text_area(
-            "旅行需求",
+            "旅行需求（可选）",
             placeholder="例如：规划五天云南旅行，预算五千元，偏好自然风光和徒步，不要每天安排太满。",
             height=130,
+            max_chars=4000,
+            help="可以只填写下方旅行条件，无需重复描述。",
         )
         with st.expander("补充结构化条件", expanded=True):
             left, right = st.columns(2)
@@ -207,8 +256,12 @@ def render_input_form(models: dict) -> None:
                 "旅行偏好",
                 ["历史文化", "自然风光", "徒步", "摄影", "美食", "亲子", "博物馆", "休闲", "购物"],
             )
-            use_date = st.checkbox("指定出发日期")
-            start_date = st.date_input("出发日期", value=date.today(), disabled=not use_date)
+            start_date = st.date_input(
+                "出发日期（可选）",
+                value=None,
+                min_value=date.today(),
+                help="点击选择日期；留空表示暂未确定出发日期。",
+            )
             pace = st.select_slider("旅行节奏", options=["轻松", "平衡", "紧凑"], value="平衡")
         provider_options = ["ollama"]
         if models.get("deepseek_configured"):
@@ -228,14 +281,14 @@ def render_input_form(models: dict) -> None:
             "travelers": int(travelers),
             "travel_preferences": preferences,
             "constraints": {"pace": {"轻松": "relaxed", "平衡": "balanced", "紧凑": "intensive"}[pace]},
-            "start_date": start_date.isoformat() if use_date else None,
+            "start_date": start_date.isoformat() if start_date else None,
             "ai_provider": provider,
             "ai_model": model,
         }
         try:
             result = api_post("/agent/runs", payload)
         except requests.RequestException as error:
-            st.error(f"任务创建失败：{error}")
+            st.error(f"任务创建失败：{request_error_message(error)}")
         else:
             st.session_state["thread_id"] = result["thread_id"]
             st.rerun()
