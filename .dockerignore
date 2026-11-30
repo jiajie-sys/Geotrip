@@ -5,5 +5,7 @@ __pycache__
 .pytest_cache
 .env
 data/geotrip.db
+data/ui_appearance.json
+data/.ui_appearance-*.tmp
 .ipynb_checkpoints
 Untitled.ipynb

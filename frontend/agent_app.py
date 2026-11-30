@@ -4,7 +4,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+import tempfile
 from datetime import date
+from html import escape
 from pathlib import Path
 
 import requests
@@ -15,6 +17,14 @@ API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000/api/v1").rstrip(
 USER_ID = os.getenv("GEOTRIP_USER_ID", "local-user")
 HEADERS = {"X-User-ID": USER_ID}
 MOUNTAIN_IMAGE_PATH = Path(__file__).resolve().parent / "assets" / "geotrip-mountain-hero.webp"
+UI_SETTINGS_PATH = Path(os.getenv(
+    "GEOTRIP_UI_SETTINGS_PATH",
+    str(Path(__file__).resolve().parents[1] / "data" / "ui_appearance.json"),
+))
+DEFAULT_HOMEPAGE_COPY = {
+    "title": "从雪山到森林，\n把远方规划成路线。",
+    "subtitle": "Research Agent 检索真实资料，Planner Agent 组织每日行程，Reviewer Agent 校验预算与节奏；最终保存之前，决定权始终在你手里。",
+}
 
 STAGES = [
     ("parse_request", "理解需求"),
@@ -28,6 +38,92 @@ STAGES = [
     ("save_itinerary", "保存结果"),
     ("final_response", "完成"),
 ]
+
+
+def load_homepage_copy() -> dict[str, str]:
+    try:
+        saved = json.loads(UI_SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_HOMEPAGE_COPY.copy()
+    if not isinstance(saved, dict):
+        return DEFAULT_HOMEPAGE_COPY.copy()
+    return {
+        key: saved[key].strip()
+        if isinstance(saved.get(key), str) and 0 < len(saved[key].strip()) <= limit
+        else DEFAULT_HOMEPAGE_COPY[key]
+        for key, limit in (("title", 100), ("subtitle", 500))
+    }
+
+
+def save_homepage_copy(title: str, subtitle: str) -> dict[str, str]:
+    copy = {"title": title.strip(), "subtitle": subtitle.strip()}
+    for key, label, limit in (("title", "主标题", 100), ("subtitle", "副标题", 500)):
+        if not 0 < len(copy[key]) <= limit:
+            raise ValueError(f"{label}请填写 1–{limit} 个字")
+    UI_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        # Replace atomically so interrupted writes cannot truncate settings.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=UI_SETTINGS_PATH.parent,
+            prefix=".ui_appearance-", suffix=".tmp", delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            json.dump(copy, temporary, ensure_ascii=False, indent=2)
+        temporary_path.replace(UI_SETTINGS_PATH)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return copy
+
+
+def render_homepage_settings(copy: dict[str, str]) -> dict[str, str]:
+    with st.expander("自定义首页文案"):
+        st.caption("修改页面顶部的主标题和副标题，保存后刷新、重启仍保留。")
+        if "_gt_title" not in st.session_state:
+            st.session_state["_gt_title"] = copy["title"]
+            st.session_state["_gt_subtitle"] = copy["subtitle"]
+        if st.button("恢复默认文案", key="gt_reset_copy", use_container_width=True):
+            try:
+                copy = save_homepage_copy(**DEFAULT_HOMEPAGE_COPY)
+            except (OSError, ValueError) as error:
+                st.error(f"恢复失败：{error}")
+            else:
+                st.session_state["_gt_title"] = copy["title"]
+                st.session_state["_gt_subtitle"] = copy["subtitle"]
+                st.success("已恢复默认文案")
+        with st.form("gt_homepage_copy_form"):
+            title = st.text_area("首页主标题", key="_gt_title", height=100, max_chars=100)
+            subtitle = st.text_area("首页副标题", key="_gt_subtitle", height=160, max_chars=500)
+            submitted = st.form_submit_button("保存首页文案", type="primary", use_container_width=True)
+        if submitted:
+            try:
+                copy = save_homepage_copy(title, subtitle)
+            except (OSError, ValueError) as error:
+                st.error(f"保存失败：{error}")
+            else:
+                st.success("已保存，首页文案已更新")
+    return copy
+
+
+def render_hero(copy: dict[str, str]) -> None:
+    title = escape(copy["title"]).replace("\n", "<br>")
+    subtitle = escape(copy["subtitle"]).replace("\n", "<br>")
+    st.markdown(
+        f"""
+        <section class="gt-hero">
+          <div class="gt-hero-content">
+            <small>GEOTRIP · INTELLIGENT JOURNEY DESIGN</small>
+            <h1>{title}</h1>
+            <p>{subtitle}</p>
+            <div class="gt-hero-tags">
+              <span>RAG 目的地资料</span><span>Multi-Agent 协作</span><span>人工确认后保存</span>
+            </div>
+          </div>
+        </section>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def api_get(path: str, timeout: float = 10):
@@ -159,17 +255,22 @@ def render_progress(run: dict) -> None:
 
 
 def render_itinerary(itinerary: dict | None) -> None:
+    with st.container(key="gt-itinerary"):
+        _render_itinerary_content(itinerary)
+
+
+def _render_itinerary_content(itinerary: dict | None) -> None:
     if not itinerary:
         st.info("行程草稿尚未生成。")
         return
     st.markdown(
         f"<div class='gt-itinerary-head'><div><small>ITINERARY DRAFT</small>"
-        f"<h2>{itinerary.get('destination', '旅行行程')}</h2></div>"
-        f"<p>{itinerary.get('summary', '')}</p></div>",
+        f"<h2>{escape(str(itinerary.get('destination', '旅行行程')))}</h2></div>"
+        f"<p>{escape(str(itinerary.get('summary', '')))}</p></div>",
         unsafe_allow_html=True,
     )
-    for day in itinerary.get("days", []):
-        with st.container(border=True):
+    for index, day in enumerate(itinerary.get("days", [])):
+        with st.container(border=True, key=f"gt-day-{index}"):
             top = st.columns([0.18, 0.82])
             top[0].markdown(f"<div class='gt-day-number'>D{day.get('day')}</div>", unsafe_allow_html=True)
             top[1].subheader(day.get("title", "当日安排"))
@@ -322,22 +423,22 @@ def render_approval(run: dict) -> None:
     validation = state.get("validation_result") or interrupt.get("validation")
     render_validation(validation)
     render_itinerary(itinerary)
-    st.divider()
-    st.subheader("确认这份行程")
-    feedback = st.text_area("修改意见", placeholder="例如：把第三天安排减少一些，多留时间休息。")
-    approve_col, revise_col = st.columns(2)
-    if approve_col.button("确认并保存行程", type="primary", use_container_width=True):
-        api_post(
-            f"/agent/runs/{run['thread_id']}/resume",
-            {"action": "approve", "feedback": "", "updates": {}},
-        )
-        st.rerun()
-    if revise_col.button("按意见重新规划", use_container_width=True, disabled=not feedback.strip()):
-        api_post(
-            f"/agent/runs/{run['thread_id']}/resume",
-            {"action": "revise", "feedback": feedback, "updates": {}},
-        )
-        st.rerun()
+    with st.container(key="gt-approval"):
+        st.subheader("确认这份行程")
+        feedback = st.text_area("修改意见", placeholder="例如：把第三天安排减少一些，多留时间休息。")
+        approve_col, revise_col = st.columns(2)
+        if approve_col.button("确认并保存行程", type="primary", use_container_width=True):
+            api_post(
+                f"/agent/runs/{run['thread_id']}/resume",
+                {"action": "approve", "feedback": "", "updates": {}},
+            )
+            st.rerun()
+        if revise_col.button("按意见重新规划", use_container_width=True, disabled=not feedback.strip()):
+            api_post(
+                f"/agent/runs/{run['thread_id']}/resume",
+                {"action": "revise", "feedback": feedback, "updates": {}},
+            )
+            st.rerun()
 
 
 def render_workspace(run: dict) -> None:
@@ -398,7 +499,7 @@ def inject_style() -> None:
         <style>
         :root { --gt-ink:#10251f; --gt-muted:#536660; --gt-orange:#ed8652; --gt-orange-deep:#d76132; --gt-teal:#0d6c63; --gt-forest:#092b27; --gt-paper:#f5f7f1; }
         .stApp {
-            color:var(--gt-ink);
+            color:#f5faf7;
             background-image:linear-gradient(180deg,rgba(5,24,21,.48),rgba(4,20,18,.82)),var(--gt-mountain);
             background-size:cover;
             background-position:center center;
@@ -408,7 +509,7 @@ def inject_style() -> None:
         [data-testid='stHeader'] { background:linear-gradient(180deg,rgba(4,20,18,.72),rgba(4,20,18,0)); }
         [data-testid='stToolbar'] button { color:#f7fbf8 !important; }
         .block-container { max-width: 1320px; padding-top: 1.8rem; padding-bottom: 5rem; }
-        h1,h2,h3 { font-family: Georgia, 'Times New Roman', serif; color:var(--gt-ink); letter-spacing:-.02em; }
+        h1,h2,h3 { font-family: Georgia, 'Times New Roman', serif; color:#f5faf7; letter-spacing:-.02em; }
         p, label, input, textarea, button { font-size:1rem !important; line-height:1.55; }
         button { min-height:44px !important; min-width:44px !important; touch-action:manipulation; cursor:pointer; }
         button:disabled { cursor:not-allowed; }
@@ -426,10 +527,10 @@ def inject_style() -> None:
             margin-bottom:1.5rem;
             overflow:hidden;
         }
-        .gt-hero-content { max-width:770px; }
+        .gt-hero-content { width:100%; max-width:900px; min-width:0; }
         .gt-hero small,.gt-section-label,.gt-glass-intro small { color:#ffc49d; font-size:.72rem; letter-spacing:.17em; font-weight:800; }
-        .gt-hero h1 { color:#fff; font-size:clamp(2.65rem,5vw,5.3rem); line-height:1.01; margin:.45rem 0 1rem; text-shadow:0 3px 24px rgba(0,0,0,.38); }
-        .gt-hero p { color:rgba(250,253,250,.90); max-width:690px; font-size:1.09rem !important; text-shadow:0 2px 14px rgba(0,0,0,.28); }
+        .gt-hero h1 { color:#fff; font-size:clamp(2.3rem,4.3vw,4.4rem); line-height:1.16; text-wrap:balance; overflow-wrap:anywhere; margin:.45rem 0 1rem; text-shadow:0 3px 24px rgba(0,0,0,.38); }
+        .gt-hero p { color:#f5faf7; max-width:760px; overflow-wrap:anywhere; font-size:1.09rem !important; text-shadow:0 2px 14px rgba(0,0,0,.28); }
         .gt-hero-tags { display:flex; flex-wrap:wrap; gap:.55rem; margin-top:1.35rem; }
         .gt-hero-tags span { color:#f8fbf8; border:1px solid rgba(255,255,255,.25); background:rgba(7,35,31,.42); backdrop-filter:blur(12px); border-radius:999px; padding:.45rem .75rem; font-size:.78rem; font-weight:650; }
         .gt-glass-intro {
@@ -442,9 +543,10 @@ def inject_style() -> None:
             box-shadow:0 18px 55px rgba(0,24,21,.18);
         }
         .gt-glass-intro small { color:var(--gt-orange-deep); }
-        .gt-glass-intro h2 { font-size:clamp(1.9rem,3vw,3rem); margin:.25rem 0 .45rem; }
+        .gt-glass-intro h2 { color:var(--gt-ink); font-size:clamp(1.9rem,3vw,3rem); margin:.25rem 0 .45rem; }
         .gt-glass-intro p { color:#405650; margin:0; max-width:850px; }
         [data-testid='stForm'] {
+            color:var(--gt-ink);
             padding:1.5rem;
             border:1px solid rgba(255,255,255,.48);
             border-radius:24px;
@@ -452,37 +554,67 @@ def inject_style() -> None:
             backdrop-filter:blur(24px) saturate(118%);
             box-shadow:0 24px 70px rgba(0,20,18,.23);
         }
+        [data-testid='stForm'] label,[data-testid='stForm'] [data-testid='stMarkdownContainer'] p { color:var(--gt-ink); }
         [data-testid='stExpander'] { border-color:rgba(14,88,79,.18) !important; background:rgba(255,255,255,.42); border-radius:16px; }
         [data-testid='stTextArea'] textarea,[data-testid='stTextInput'] input,[data-testid='stNumberInput'] input { background:rgba(255,255,255,.72) !important; border-color:rgba(12,96,86,.20) !important; }
         [data-testid='stSelectbox']>div>div,[data-testid='stMultiSelect']>div>div { background:rgba(255,255,255,.70) !important; }
         .gt-step { display:flex; gap:.75rem; align-items:center; min-height:58px; padding:.72rem; border-radius:14px; border:1px solid rgba(255,255,255,.42); background:rgba(245,249,245,.80); backdrop-filter:blur(14px); margin:.35rem 0; box-shadow:0 10px 26px rgba(0,29,25,.10); }
         .gt-step>span { width:30px; height:30px; display:grid; place-items:center; border-radius:50%; background:#f0ece5; font-size:.72rem; font-weight:800; }
-        .gt-step strong,.gt-step small { display:block; }
+        .gt-step strong,.gt-step small { display:block; color:var(--gt-ink); }
         .gt-step small { color:var(--gt-muted); margin-top:.08rem; }
         .gt-step.done>span { background:#d9efeb; color:#075d59; }
         .gt-step.active { border-color:rgba(232,93,42,.45); box-shadow:0 0 0 3px rgba(232,93,42,.08); }
         .gt-step.active>span { background:var(--gt-orange); color:white; }
-        .gt-event { display:flex; flex-direction:column; padding:.68rem .78rem; border-left:3px solid var(--gt-teal); background:rgba(245,249,245,.82); backdrop-filter:blur(12px); margin:.35rem 0; border-radius:0 12px 12px 0; overflow-wrap:anywhere; box-shadow:0 8px 24px rgba(0,28,24,.09); }
+        .gt-event { display:flex; flex-direction:column; color:var(--gt-ink); padding:.68rem .78rem; border-left:3px solid var(--gt-teal); background:rgba(245,249,245,.94); backdrop-filter:blur(12px); margin:.35rem 0; border-radius:0 12px 12px 0; overflow-wrap:anywhere; box-shadow:0 8px 24px rgba(0,28,24,.09); }
         .gt-event-type { color:var(--gt-teal); text-transform:uppercase; font-size:.65rem; letter-spacing:.11em; font-weight:800; }
         .gt-spaced { margin-top:1.5rem; }
         .gt-itinerary-head { padding:1.45rem 1.6rem; border:1px solid rgba(255,255,255,.24); border-radius:22px; background:linear-gradient(120deg,rgba(11,55,49,.96),rgba(11,112,101,.88)); backdrop-filter:blur(18px); color:white; margin-bottom:1rem; box-shadow:0 18px 46px rgba(0,28,25,.24); }
         .gt-itinerary-head h2,.gt-itinerary-head p { color:white; margin:.2rem 0; }
         .gt-itinerary-head small { color:#f5b795; letter-spacing:.14em; font-weight:800; }
         .gt-day-number { width:52px; height:52px; display:grid; place-items:center; border-radius:15px; background:#ffe5d6; color:#a73b18; font-weight:800; }
-        [data-testid='stVerticalBlockBorderWrapper'] { background:rgba(245,249,245,.84); backdrop-filter:blur(18px); border-color:rgba(255,255,255,.46) !important; box-shadow:0 16px 42px rgba(0,26,23,.14); }
+        .st-key-gt-itinerary,.st-key-gt-approval {
+            color:#f5faf7; background:rgba(4,24,21,.92);
+            padding:clamp(1rem,2.5vw,1.7rem); border:1px solid rgba(230,246,236,.25);
+            border-radius:24px; backdrop-filter:blur(20px);
+            box-shadow:0 18px 48px rgba(0,16,13,.25); margin-bottom:1rem;
+        }
+        .st-key-gt-itinerary [class*='st-key-gt-day-'] {
+            background:rgba(240,255,247,.05); padding:1.2rem;
+            border:1px solid rgba(220,246,230,.22); border-radius:18px;
+        }
+        .st-key-gt-itinerary h2,.st-key-gt-itinerary h3,.st-key-gt-itinerary p,
+        .st-key-gt-itinerary li,.st-key-gt-itinerary strong,
+        .st-key-gt-itinerary [data-testid='stMetricValue'],
+        .st-key-gt-itinerary [data-testid='stMetricLabel'],
+        .st-key-gt-approval h3,.st-key-gt-approval label p { color:#f5faf7 !important; }
+        .st-key-gt-itinerary [data-testid='stCaptionContainer'] p { color:#d8e7df !important; }
+        .st-key-gt-itinerary [data-testid='stExpander'] { background:rgba(9,43,36,.96); border-color:rgba(230,246,236,.25) !important; }
+        .st-key-gt-itinerary a { color:#b9e8df; text-decoration:underline; }
+        .st-key-gt-itinerary code { background:#24473c; color:#effaf2; overflow-wrap:anywhere; }
+        .st-key-gt-itinerary [data-testid='stMarkdownContainer'] { overflow-wrap:anywhere; }
+        .st-key-gt-approval textarea { color:#10251f !important; background:#f6faf7 !important; }
+        .st-key-gt-approval textarea::placeholder { color:#536660 !important; }
         div[data-testid='stButton'] button,div[data-testid='stFormSubmitButton'] button { min-height:48px; border-radius:14px; border:1px solid rgba(12,87,78,.28); background:rgba(246,250,246,.87); color:#113b35; font-weight:750; box-shadow:0 8px 24px rgba(0,33,28,.12); transition:transform .18s ease,box-shadow .18s ease,filter .18s ease; }
-        div[data-testid='stButton'] button[kind='primary'],div[data-testid='stFormSubmitButton'] button[kind='primary'] { background:linear-gradient(135deg,#f5ad70,#e56f42) !important; color:#10241f !important; border-color:rgba(255,206,168,.72) !important; box-shadow:0 12px 30px rgba(181,73,34,.28); }
+        div[data-testid='stButton'] button[kind^='primary'],div[data-testid='stFormSubmitButton'] button[kind^='primary'] { background:linear-gradient(135deg,#f5ad70,#e56f42) !important; color:#10241f !important; border-color:rgba(255,206,168,.72) !important; box-shadow:0 12px 30px rgba(181,73,34,.28); }
+        div[data-testid='stButton'] button p,div[data-testid='stFormSubmitButton'] button p { color:inherit !important; }
+        div[data-testid='stButton'] button:disabled { color:#d2dfd8 !important; background:#29453b !important; border-color:#678477 !important; opacity:1; }
         div[data-testid='stButton'] button:hover,div[data-testid='stFormSubmitButton'] button:hover { transform:translateY(-2px); filter:saturate(108%); box-shadow:0 14px 34px rgba(0,31,27,.18); }
         [data-testid='stSidebar']>div:first-child { background:linear-gradient(180deg,rgba(5,34,29,.91),rgba(4,24,21,.94)); backdrop-filter:blur(24px) saturate(120%); border-right:1px solid rgba(255,255,255,.13); }
         [data-testid='stSidebar'] h1,[data-testid='stSidebar'] h2,[data-testid='stSidebar'] h3,[data-testid='stSidebar'] p,[data-testid='stSidebar'] label,[data-testid='stSidebar'] [data-testid='stCaptionContainer'] { color:#eef7f2 !important; }
+        [data-testid='stSidebar'] [data-testid='stExpander'] { background:rgba(255,255,255,.06); border-color:rgba(255,255,255,.22) !important; }
+        [data-testid='stSidebar'] [data-testid='stExpander'] summary,[data-testid='stSidebar'] [data-testid='stExpander'] summary:hover { background:#29493e; color:#eef7f2; border-radius:12px; }
+        [data-testid='stSidebar'] [data-testid='stForm'] { background:transparent; padding:.3rem 0; border:0; box-shadow:none; backdrop-filter:none; }
+        [data-testid='stSidebar'] textarea { color:#10251f !important; background:#f6faf7 !important; }
         [data-testid='stSidebar'] div[data-testid='stButton'] button { background:rgba(255,255,255,.10); color:#f5faf7; border-color:rgba(255,255,255,.20); box-shadow:none; }
         [data-testid='stSidebar'] div[data-testid='stButton']:first-of-type button { background:linear-gradient(135deg,#f4a86e,#e36c42); color:#10241f; border-color:rgba(255,212,180,.55); }
+        [data-testid='stMain'] [data-testid='stAlert'] { background:#103d30; border:1px solid #679e84; border-radius:14px; }
+        [data-testid='stMain'] [data-testid='stAlert'] p,[data-testid='stMain'] [data-testid='stAlert'] li { color:#f5faf7 !important; }
         button:focus-visible, input:focus-visible, textarea:focus-visible { outline:3px solid #087f7b !important; outline-offset:2px; }
         @media(max-width:700px){
             .stApp{background-attachment:scroll;background-position:58% center}
             .block-container{padding:1rem}
             .gt-hero{min-height:420px;padding:1.35rem;border-radius:22px;background-position:56% center;background-image:linear-gradient(180deg,rgba(3,20,18,.28),rgba(3,20,18,.91)),var(--gt-mountain)}
-            .gt-hero h1{font-size:2.7rem}.gt-hero-tags{gap:.4rem}.gt-hero-tags span{font-size:.7rem;padding:.38rem .58rem}
+            .gt-hero h1{font-size:2.25rem}.gt-hero-tags{gap:.4rem}.gt-hero-tags span{font-size:.7rem;padding:.38rem .58rem}
             .gt-glass-intro{padding:1.15rem;border-radius:18px}.gt-itinerary-head{padding:1rem}
             [data-testid='stForm']{padding:1rem;border-radius:19px}
         }
@@ -496,21 +628,9 @@ def inject_style() -> None:
 def render_app() -> None:
     st.set_page_config(page_title="GeoTrip Agent", page_icon="G", layout="wide")
     inject_style()
-    st.markdown(
-        """
-        <section class="gt-hero">
-          <div class="gt-hero-content">
-            <small>GEOTRIP · INTELLIGENT JOURNEY DESIGN</small>
-            <h1>从雪山到森林，<br>把远方规划成路线。</h1>
-            <p>Research Agent 检索真实资料，Planner Agent 组织每日行程，Reviewer Agent 校验预算与节奏；最终保存之前，决定权始终在你手里。</p>
-            <div class="gt-hero-tags">
-              <span>RAG 目的地资料</span><span>Multi-Agent 协作</span><span>人工确认后保存</span>
-            </div>
-          </div>
-        </section>
-        """,
-        unsafe_allow_html=True,
-    )
+    with st.sidebar:
+        homepage_copy = render_homepage_settings(load_homepage_copy())
+    render_hero(homepage_copy)
     try:
         models = get_models()
         runs = get_runs()

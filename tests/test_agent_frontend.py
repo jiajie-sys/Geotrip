@@ -87,3 +87,50 @@ def test_model_validation_message_and_connection_error_are_readable():
     }])
     assert frontend.request_error_message(error).startswith("请填写旅行需求")
     assert "后端是否运行" in frontend.request_error_message(requests.ConnectionError())
+
+
+def test_homepage_copy_save_refresh_reset_and_escape(tmp_path, monkeypatch):
+    settings_path = tmp_path / "data" / "ui_appearance.json"
+    monkeypatch.setattr(frontend, "UI_SETTINGS_PATH", settings_path)
+    source = (
+        "from frontend.agent_app import load_homepage_copy, render_homepage_settings, render_hero\n"
+        "import streamlit as st\n"
+        "with st.sidebar:\n"
+        "    copy = render_homepage_settings(load_homepage_copy())\n"
+        "render_hero(copy)\n"
+    )
+    app = AppTest.from_string(source).run()
+    assert not app.exception
+    assert not settings_path.exists()
+    title = '我的山海旅程\n<script>alert("hi")</script>'
+    subtitle = "慢慢走，一起看世界。"
+    app.text_area(key="_gt_title").set_value(title)
+    app.text_area(key="_gt_subtitle").set_value(subtitle)
+    next(button for button in app.button if button.label == "保存首页文案").click().run()
+    assert not app.exception
+    assert frontend.load_homepage_copy() == {"title": title, "subtitle": subtitle}
+    hero = next(item.value for item in app.markdown if 'class="gt-hero"' in item.value)
+    assert "我的山海旅程<br>&lt;script&gt;" in hero
+    assert "<script>" not in hero
+    assert subtitle in hero
+    refreshed = AppTest.from_string(source).run()
+    assert refreshed.text_area(key="_gt_title").value == title
+    refreshed.text_area(key="_gt_title").set_value(" ")
+    next(button for button in refreshed.button if button.label == "保存首页文案").click().run()
+    assert refreshed.error
+    assert frontend.load_homepage_copy()["title"] == title
+    refreshed.button(key="gt_reset_copy").click().run()
+    assert not refreshed.exception
+    assert frontend.load_homepage_copy() == frontend.DEFAULT_HOMEPAGE_COPY
+    assert refreshed.text_area(key="_gt_title").value == frontend.DEFAULT_HOMEPAGE_COPY["title"]
+
+
+def test_bad_homepage_settings_fall_back_without_crashing(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    settings_path = tmp_path / "missing.json"
+    monkeypatch.setattr(frontend, "UI_SETTINGS_PATH", settings_path)
+    assert frontend.load_homepage_copy() == frontend.DEFAULT_HOMEPAGE_COPY
+    for invalid in ("not-json", "[]", '{"title":42,"subtitle":""}'):
+        with patch.object(type(settings_path), "read_text", return_value=invalid):
+            assert frontend.load_homepage_copy() == frontend.DEFAULT_HOMEPAGE_COPY

@@ -8,6 +8,8 @@ data/geotrip.db-wal
 data/agent_checkpoints.sqlite
 data/agent_checkpoints.sqlite-shm
 data/agent_checkpoints.sqlite-wal
+data/ui_appearance.json
+data/.ui_appearance-*.tmp
 # Python
 __pycache__/
 *.pyc
