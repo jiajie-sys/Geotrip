@@ -38,7 +38,9 @@ def load_knowledge_documents() -> list[dict]:
                         "category": first_line.casefold().replace(" ", "_"),
                         "season": "",
                         "source": str(file_path.relative_to(KNOWLEDGE_DIR.parent.parent)).replace("\\", "/"),
-                        "updated_at": updated_at,
+                        "file_modified_at": updated_at,
+                        "content_updated_at": None,
+                        "freshness": "unverified_static",
                     },
                 }
             )

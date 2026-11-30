@@ -4,6 +4,23 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
+class CostAssumptions(BaseModel):
+    round_trip_per_person: Optional[float] = Field(default=None, ge=0, le=10000000)
+    hotel_per_room_night: Optional[float] = Field(default=None, ge=0, le=10000000)
+    food_per_person_day: Optional[float] = Field(default=None, ge=0, le=10000000)
+    local_transport_per_person_day: Optional[float] = Field(default=None, ge=0, le=10000000)
+    activities_per_person_total: Optional[float] = Field(default=None, ge=0, le=10000000)
+    contingency_total: Optional[float] = Field(default=None, ge=0, le=10000000)
+    basis: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def require_basis(self):
+        if any(v is not None for k, v in self.model_dump().items() if k != "basis"):
+            if not self.basis.strip():
+                raise ValueError("填写参考单价时，请说明价格依据，例如查到的平台、日期或个人预估")
+        return self
+
+
 class AgentRunCreate(BaseModel):
     original_request: str = Field(default="", max_length=4000)
     destination: Optional[str] = Field(default=None, max_length=120)
@@ -13,10 +30,18 @@ class AgentRunCreate(BaseModel):
     travel_preferences: list[str] = Field(default_factory=list, max_length=20)
     constraints: dict[str, Any] = Field(default_factory=dict)
     start_date: Optional[date] = None
+    origin: Optional[str] = Field(default=None, max_length=120)
+    budget_scope: Optional[Literal["whole_trip", "destination_only"]] = None
+    transport_mode: Optional[Literal["train", "flight", "driving", "other"]] = None
+    accommodation_level: Optional[Literal["budget", "midrange", "upscale", "none"]] = None
+    rooms: Optional[int] = Field(default=None, ge=1, le=20)
+    nights: Optional[int] = Field(default=None, ge=0, le=30)
+    online_research: bool = True
+    cost_assumptions: CostAssumptions = Field(default_factory=CostAssumptions)
     ai_model: Optional[str] = Field(default=None, max_length=120)
     ai_provider: Optional[Literal["ollama", "deepseek"]] = None
 
-    @field_validator("original_request", "destination")
+    @field_validator("original_request", "destination", "origin")
     @classmethod
     def strip_request_text(cls, value):
         return value.strip() if isinstance(value, str) else value
@@ -24,10 +49,14 @@ class AgentRunCreate(BaseModel):
     @model_validator(mode="after")
     def normalize_request(self):
         self.destination = self.destination or None
+        self.origin = self.origin or None
+        if self.accommodation_level == "none":
+            self.nights = 0
+            self.rooms = None
         if not self.original_request:
             if not any((
                 self.destination, self.travel_days, self.budget,
-                self.travel_preferences, self.start_date,
+                self.travel_preferences, self.start_date, self.origin,
             )):
                 raise ValueError("请填写旅行需求，或至少填写目的地、天数、预算等一项旅行条件")
             # Persist a readable request for history and the Planner even when
@@ -72,7 +101,8 @@ class ActivityItem(BaseModel):
     location: str = ""
     duration_hours: float = Field(default=1.0, gt=0, le=24)
     transport: str = "待确认"
-    estimated_cost: float = Field(default=0, ge=0)
+    estimated_cost: Optional[float] = Field(default=None, ge=0)
+    source_url: Optional[str] = None
     data_status: Literal["verified", "knowledge_base", "estimate", "unavailable"] = "estimate"
 
 
@@ -81,20 +111,24 @@ class AgentDayPlan(BaseModel):
     title: str
     pace: Literal["relaxed", "balanced", "intensive"] = "balanced"
     activities: list[ActivityItem]
-    daily_cost: float = Field(default=0, ge=0)
+    daily_cost: Optional[float] = Field(default=None, ge=0)
     notes: list[str] = Field(default_factory=list)
 
 
 class BudgetSummary(BaseModel):
     total_budget: float = Field(ge=0)
-    estimated_total: float = Field(ge=0)
-    transport: float = Field(ge=0)
-    accommodation: float = Field(ge=0)
-    food: float = Field(ge=0)
-    activities: float = Field(ge=0)
-    contingency: float = Field(ge=0)
+    estimated_total: Optional[float] = Field(default=None, ge=0)
+    transport: Optional[float] = Field(default=None, ge=0)
+    accommodation: Optional[float] = Field(default=None, ge=0)
+    food: Optional[float] = Field(default=None, ge=0)
+    activities: Optional[float] = Field(default=None, ge=0)
+    contingency: Optional[float] = Field(default=None, ge=0)
+    entered_subtotal: float = Field(default=0, ge=0)
+    pending_count: int = Field(default=0, ge=0)
+    line_items: list[dict[str, Any]] = Field(default_factory=list)
+    completeness: Literal["incomplete", "user_estimate"] = "incomplete"
     currency: str = "CNY"
-    note: str = "所有金额均为规划估算，不是实时报价。"
+    note: str = "缺少价格依据的项目为待查询；用户参考单价不是供应商实时报价。"
 
 
 class SourceReference(BaseModel):
@@ -102,6 +136,9 @@ class SourceReference(BaseModel):
     source: str
     category: str = "travel_knowledge"
     score: Optional[float] = None
+    retrieved_at: Optional[str] = None
+    content_updated_at: Optional[str] = None
+    freshness: str = "unverified"
 
 
 class AgentItinerary(BaseModel):
@@ -111,6 +148,8 @@ class AgentItinerary(BaseModel):
     budget: BudgetSummary
     sources: list[SourceReference] = Field(default_factory=list)
     data_notes: list[str] = Field(default_factory=list)
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    trip_context: dict[str, Any] = Field(default_factory=dict)
 
 
 class ItineraryValidation(BaseModel):

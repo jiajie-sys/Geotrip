@@ -1,5 +1,9 @@
 # GeoTrip Agent 架构说明
 
+> 当前费用/来源约束以 DATA_RELIABILITY.md 为准：已删除比例预算，新增出发住宿条件，
+> 全行程天气与在线地点工具（共11个工具），配置AMAP_API_KEY时优先高德。
+> RAG文件时间仅表示file_modified_at；未知内容时间不标实时。模型金额和无证地址在Reviewer前被覆盖。
+
 ## 1. 系统架构
 
 ```mermaid
@@ -77,20 +81,22 @@ Prompt 在 Planner 节点内部构建，不进入 Checkpoint；大文件和数�
 | `search_attractions` | 本地 attractions JSON | 否 |
 | `retrieve_travel_knowledge` | FAISS 知识库 | 否 |
 | `get_user_preferences` | SQLite | 否 |
-| `calculate_trip_budget` | 确定性比例规则 | 否，明确为估算 |
+| `calculate_trip_budget` | 用户参考单价 × 人数/天数/间夜 | 否，缺价为 null |
 | `validate_itinerary` | Pydantic + 确定性规则 | 否 |
 | `get_trip_detail` | SQLite | 否 |
 | `save_trip` | SQLite 幂等 Upsert | 否 |
 | `get_weather` | Open-Meteo | 是，仅 16 天范围内 |
+| `research_destination_online` | 高德优先，未配置时 OSM | 查询快照；非营业/库存/价格保证 |
+| `get_trip_weather` | Open-Meteo 全行程逐日预报 | 明确覆盖日期和缺失日期 |
 
-未配置地图路线、交通与住宿服务时，Research Agent 返回 `available=false` 和原因。Planner Prompt 明确禁止虚构精确路线、交通时长和实时报价。
+配置高德时，Research Agent 可查询酒店/景点 POI 和城市定位点之间的示意路线。未获得库存、房型报价或车票服务时保持不可用。模型草稿进入 Reviewer 前，ground_itinerary 用程序控制的预算、地点来源和未知状态覆盖模型金额与核验标签。
 
 ## 5. RAG 适配
 
 保留原 `paraphrase-multilingual-MiniLM-L12-v2` 和 FAISS `IndexFlatIP`。升级后：
 
 1. 每个 Markdown 文件按二级标题拆分。
-2. 文档记录 `destination/country/province/category/season/source/updated_at`。
+2. 文档记录 `destination/country/province/category/season/source`；`file_modified_at` 与未知的 `content_updated_at` 分开，文件时间不证明内容实时。
 3. 384 维向量 L2 归一化后写入 FAISS。
 4. 检索返回文本、分数和元数据，而不是只返回拼接字符串。
 5. Research Agent 将真实来源交给 Planner，系统在模型输出后确定性覆盖 `sources`。

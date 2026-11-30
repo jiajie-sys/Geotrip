@@ -45,9 +45,11 @@ def sample_itinerary(days=3, estimated_total=900):
 
 def test_budget_tool_returns_explicit_estimate():
     result = calculate_trip_budget(5000, 5, 2)
-    assert result["per_day"] == 1000
-    assert sum(result["allocation"].values()) == 5000
-    assert "不是" in result["note"]
+    assert result["estimated_total"] is None
+    assert result["entered_subtotal"] == 0
+    assert result["pending_count"] == 6
+    assert all(row["amount"] is None for row in result["line_items"])
+    assert "allocation" not in result
 
 
 def test_validation_passes_reasonable_plan_and_rejects_budget_overrun():

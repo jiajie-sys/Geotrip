@@ -54,6 +54,10 @@ def generate_agent_itinerary(state: dict, feedback: str = "") -> dict:
 天数：{state.get('travel_days')}
 总预算：{state.get('budget')} CNY
 人数：{state.get('travelers', 1)}
+出发城市：{state.get('origin') or '未提供（仅目的地预算时允许）'}
+预算范围：{state.get('budget_scope')}
+往返交通方式：{state.get('transport_mode') or '未指定'}
+住宿需求：{state.get('accommodation_level')}，{state.get('rooms')}间，{state.get('nights')}晚
 偏好：{json.dumps(state.get('travel_preferences', []), ensure_ascii=False)}
 长期偏好：{json.dumps(state.get('user_preferences', {}), ensure_ascii=False)}
 限制条件：{json.dumps(state.get('constraints', {}), ensure_ascii=False)}
@@ -73,10 +77,13 @@ def generate_agent_itinerary(state: dict, feedback: str = "") -> dict:
 2. 不得编造实时天气、住宿价格、票价、精确路程或交通时长。
 3. 未被真实数据验证的信息使用 data_status="estimate"；知识库信息使用 "knowledge_base"。
 4. transport 在没有路线 API 时使用“需出发前核实”，不要写虚假的精确分钟数。
-5. 预算是估算，不是报价；estimated_total 不得超过总预算。
+5. 预算只能使用外部数据中的 budget，禁止按比例拆分或为了凑预算编造费用。
+   单项 estimated_cost、daily_cost 在没有真实价格依据时返回 null，不能写0表示未知。
 6. 每天活动总时长尽量不超过 10 小时，并体现用户旅行节奏。
 7. sources 可留空，系统会用真实检索来源覆盖。
 8. 只返回一个合法 JSON 对象，不要 Markdown，不要解释。
+9. 在线资料是社区地图候选，不代表营业、库存、星级或价格经过核实。没有来源的地址、地铁线路、票价一律待查询。
+10. 第一天与最后一天为往返交通预留时间；未查到车次、航班和用时，不得编造具体班次。
 
 JSON Schema：
 {json.dumps(schema, ensure_ascii=False)}

@@ -17,6 +17,14 @@ class GeoTripState(TypedDict, total=False):
     travel_preferences: list[str]
     constraints: dict[str, Any]
     start_date: str
+    origin: str
+    budget_scope: str
+    transport_mode: str
+    accommodation_level: str
+    rooms: int
+    nights: int
+    online_research: bool
+    cost_assumptions: dict[str, Any]
     ai_model: str
     ai_provider: str
     missing_requirements: list[str]

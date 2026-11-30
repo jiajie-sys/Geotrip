@@ -38,6 +38,11 @@ def test_structured_form_can_submit_without_prose_and_choose_date(monkeypatch, w
     next(item for item in app.number_input if item.label.startswith("总预算")).set_value(10000.0)
     next(item for item in app.number_input if item.label == "旅行人数").set_value(2)
     app.multiselect[0].set_value(["历史文化", "摄影", "博物馆"])
+    next(item for item in app.text_input if item.label == "出发城市").set_value("上海")
+    next(item for item in app.selectbox if item.label == "预算包含哪些费用").set_value("包含往返交通的全程预算")
+    next(item for item in app.selectbox if item.label == "往返交通方式").set_value("高铁 / 火车")
+    next(item for item in app.selectbox if item.label == "住宿需求").set_value("舒适型（偏好，非已核实星级）")
+    next(item for item in app.number_input if item.label.startswith("住宿晚数")).set_value(6)
     departure = date.today() + timedelta(days=7)
     if with_date:
         app.date_input[0].set_value(departure)
@@ -49,6 +54,9 @@ def test_structured_form_can_submit_without_prose_and_choose_date(monkeypatch, w
     assert submitted[0].travel_days == 7
     assert submitted[0].travelers == 2
     assert submitted[0].budget == 10000
+    assert submitted[0].origin == "上海"
+    assert submitted[0].nights == 6
+    assert submitted[0].budget_scope == "whole_trip"
     assert submitted[0].start_date == (departure if with_date else None)
     assert "北京" in submitted[0].original_request
     assert app.session_state["thread_id"] == "test-thread"
@@ -134,3 +142,16 @@ def test_bad_homepage_settings_fall_back_without_crashing(tmp_path, monkeypatch)
     for invalid in ("not-json", "[]", '{"title":42,"subtitle":""}'):
         with patch.object(type(settings_path), "read_text", return_value=invalid):
             assert frontend.load_homepage_copy() == frontend.DEFAULT_HOMEPAGE_COPY
+
+
+def test_unknown_cost_and_historical_amounts_not_presented_as_quotes():
+    app = AppTest.from_string(
+        "from frontend.agent_app import render_itinerary\n"
+        "render_itinerary({'destination':'北京','summary':'test','days':[],"
+        "'budget':{'total_budget':8000,'accommodation':2800}})"
+    ).run()
+    assert not app.exception
+    assert "缺少可追溯价格明细" in app.warning[0].value
+    assert not any("2,800" in str(item.value) for item in app.metric)
+    assert frontend.money(None) == "待查询"
+    assert frontend.money(0) == "¥0.00"

@@ -40,6 +40,81 @@ STAGES = [
 ]
 
 
+SCOPES = {"请选择预算范围": None, "包含往返交通的全程预算": "whole_trip", "仅目的地消费（不含往返交通）": "destination_only"}
+MODES = {"请选择交通方式": None, "高铁 / 火车": "train", "飞机": "flight", "自驾": "driving", "其他 / 尚未确定": "other"}
+STAYS = {"请选择住宿需求": None, "经济型（偏好，非已核实星级）": "budget", "舒适型（偏好，非已核实星级）": "midrange", "高档型（偏好，非已核实星级）": "upscale", "无需住宿 / 已自行安排": "none"}
+
+
+def money(value) -> str:
+    return "待查询" if value is None else f"¥{value:,.2f}"
+
+
+def render_trip_conditions(initial: dict | None = None) -> dict:
+    initial = initial or {}
+    def selected(options, key):
+        values = list(options.values())
+        return values.index(initial.get(key)) if initial.get(key) in values else 0
+    origin = st.text_input("出发城市", value=initial.get("origin") or "", help="全程预算必须填写；仅目的地预算可留空。")
+    scope = st.selectbox("预算包含哪些费用", list(SCOPES), index=selected(SCOPES, "budget_scope"))
+    mode = st.selectbox("往返交通方式", list(MODES), index=selected(MODES, "transport_mode"))
+    stay = st.selectbox("住宿需求", list(STAYS), index=selected(STAYS, "accommodation_level"))
+    left, right = st.columns(2)
+    rooms = left.number_input("房间数", min_value=1, max_value=20, value=initial.get("rooms") or 1)
+    nights = right.number_input("住宿晚数（请填写，0 表示不住）", min_value=0, max_value=30, value=initial.get("nights"))
+    return {"origin": origin.strip() or None, "budget_scope": SCOPES[scope],
+            "transport_mode": MODES[mode], "accommodation_level": STAYS[stay],
+            "rooms": rooms, "nights": 0 if STAYS[stay] == "none" else nights}
+
+
+def render_evidence(itinerary: dict) -> None:
+    context = itinerary.get("trip_context", {})
+    if context:
+        st.markdown(f"**出发地：{context.get('origin') or '未提供'} → {context.get('destination')}**")
+        st.caption(f"日期：{context.get('start_date') or '未确定'} · {context.get('travelers')}人 · "
+                   f"{context.get('rooms') or '—'}间 / {context.get('nights') if context.get('nights') is not None else '未定'}晚 · "
+                   f"预算范围：{'全程含往返' if context.get('budget_scope') == 'whole_trip' else '仅目的地'}")
+    evidence = itinerary.get("evidence", {})
+    with st.expander("酒店候选与在线资料", expanded=True):
+        places = evidence.get("online_places", {})
+        st.caption(places.get("note") or places.get("reason") or "该历史行程没有可追溯的在线地点记录。")
+        if places.get("location"):
+            loc = places["location"]
+            st.caption(f"查询定位：{loc.get('name')}，{loc.get('country')} · 纬度{loc.get('latitude')} / 经度{loc.get('longitude')}；请确认城市匹配。")
+        st.caption(f"数据来源：{places.get('source') or '未查询'} · 查询时间：{places.get('retrieved_at') or '未查询'} · 地图数据时间：{places.get('dataset_updated_at') or '未知'}"
+                   + (f" · 使用{places.get('cache_minutes', 60)}分钟内缓存" if places.get("cached") else ""))
+        hotels = places.get("hotels", [])
+        if not hotels:
+            st.markdown("酒店：**待查询**，尚无带来源的候选。")
+        for hotel in hotels:
+            st.markdown(f"**{hotel['name']}** — {hotel['address']}")
+            st.markdown(f"[查看地图记录]({hotel['source_url']}) · 房价：**待查询** · 库存：**未核实**")
+            st.caption(f"记录修改时间：{hotel.get('content_updated_at') or '未知'}")
+        if places.get("available") and "OpenStreetMap" in places.get("source", ""):
+            st.markdown("[© OpenStreetMap contributors · ODbL](https://www.openstreetmap.org/copyright)")
+        elif places.get("available"):
+            st.markdown("[高德地图 · 在线地点数据](https://lbs.amap.com/)")
+        transport = evidence.get("transport", {})
+        st.markdown("**往返交通**")
+        st.caption(transport.get("reason") or "没有车次、航班或价格查询记录。")
+        for route in transport.get("alternatives", []):
+            st.markdown(f"地图示意：约 {route['distance_km']} km / {route['duration_hours']} 小时 · 票价：待查询")
+            if route.get("lines"):
+                st.caption("地图路线：" + " → ".join(route["lines"]))
+        if transport.get("retrieved_at"):
+            st.caption(f"路线查询时间：{transport['retrieved_at']}")
+        for link in transport.get("official_channels", []):
+            st.markdown(f"[{link['title']}]({link['url']})")
+    with st.expander("逐日天气与覆盖范围"):
+        weather = evidence.get("weather", {})
+        st.caption(weather.get("note") or weather.get("reason") or "该行程未查询天气。")
+        st.caption(f"查询时间：{weather.get('retrieved_at') or '未查询'}")
+        for row in weather.get("days", []):
+            st.markdown(f"**{row['date']}** · {row.get('temperature_2m_min')}–{row.get('temperature_2m_max')} °C"
+                        f" · 降水概率 {row.get('precipitation_probability_max')}% · 最大风速 {row.get('wind_speed_10m_max')} km/h")
+        if weather.get("missing_dates"):
+            st.markdown("未取得预报的日期：" + "、".join(weather["missing_dates"]))
+
+
 def load_homepage_copy() -> dict[str, str]:
     try:
         saved = json.loads(UI_SETTINGS_PATH.read_text(encoding="utf-8"))
@@ -138,6 +213,22 @@ def api_post(path: str, payload: dict, timeout: float = 15):
     )
     response.raise_for_status()
     return response.json()
+
+
+@st.dialog("配置高德地图")
+def render_amap_dialog() -> None:
+    st.caption("填写高德 Web 服务类型 Key。保存到本机服务配置，仅用于后端查询；不会显示已有密钥。")
+    st.caption("高德地点与路线接口不等于酒店房价或车票报价接口。")
+    with st.form("amap_configuration"):
+        key = st.text_input("高德 Web 服务 Key", type="password", max_chars=128)
+        submitted = st.form_submit_button("保存高德配置", type="primary", use_container_width=True)
+    if submitted:
+        try:
+            api_post("/agent/settings/amap", {"api_key": key})
+        except requests.RequestException as error:
+            st.error(request_error_message(error))
+        else:
+            st.rerun()
 
 
 def request_error_message(error: requests.RequestException) -> str:
@@ -269,36 +360,43 @@ def _render_itinerary_content(itinerary: dict | None) -> None:
         f"<p>{escape(str(itinerary.get('summary', '')))}</p></div>",
         unsafe_allow_html=True,
     )
+    render_evidence(itinerary)
     for index, day in enumerate(itinerary.get("days", [])):
         with st.container(border=True, key=f"gt-day-{index}"):
             top = st.columns([0.18, 0.82])
             top[0].markdown(f"<div class='gt-day-number'>D{day.get('day')}</div>", unsafe_allow_html=True)
             top[1].subheader(day.get("title", "当日安排"))
             top[1].caption(
-                f"节奏：{day.get('pace', 'balanced')} · 当日估算：¥{day.get('daily_cost', 0):,.0f}"
+                f"节奏：{day.get('pace', 'balanced')} · 当日费用：待查询 · 活动时长为建议"
             )
             for activity in day.get("activities", []):
                 st.markdown(
                     f"**{activity.get('time', '待确认')}　{activity.get('title', '')}**  \n"
                     f"{activity.get('description', '')}  \n"
-                    f"地点：{activity.get('location') or '待核实'}　·　"
+                    f"地点：{activity.get('location') if activity.get('source_url') else '具体地址待核实'}　·　"
                     f"停留：{activity.get('duration_hours', 0)} 小时　·　"
-                    f"交通：{activity.get('transport', '需出发前核实')}　·　"
-                    f"估算：¥{activity.get('estimated_cost', 0):,.0f}"
+                    f"交通：路线与时长待查询　·　费用：待查询"
                 )
+                if activity.get("source_url"):
+                    st.markdown(f"[地点记录（营业状态仍待核实）]({activity['source_url']})")
             for note in day.get("notes", []):
                 st.caption(note)
     budget = itinerary.get("budget", {})
     if budget:
-        st.subheader("预算概览")
-        cols = st.columns(5)
-        for col, key, label in zip(
-            cols,
-            ["transport", "accommodation", "food", "activities", "contingency"],
-            ["交通", "住宿", "餐饮", "活动", "机动"],
-        ):
-            col.metric(label, f"¥{budget.get(key, 0):,.0f}")
-        st.caption(budget.get("note", ""))
+        st.subheader("费用依据与预算")
+        st.metric("你的预算上限", money(budget.get("total_budget")))
+        lines = budget.get("line_items", [])
+        if not lines:
+            st.warning("该历史行程的金额缺少可追溯价格明细，不能视为实际花费；请创建新任务重新查询。")
+        else:
+            st.markdown(f"已填写参考金额小计：**{money(budget.get('entered_subtotal'))}** · 待查询项目：**{budget.get('pending_count')}项**")
+            st.markdown(f"完整参考总额：**{money(budget.get('estimated_total'))}**")
+            for row in lines:
+                status = {"pending": "待查询", "excluded": "不计入", "user_estimate": "用户参考单价，未核价"}[row["status"]]
+                st.markdown(f"**{row['label']}：{money(row['amount'])}** · {status}")
+                if row["status"] == "user_estimate":
+                    st.caption(f"{money(row['unit_price'])} × {row['quantity']}{row['unit']}；依据：{row['basis']}")
+            st.caption(budget.get("note", ""))
     notes = itinerary.get("data_notes", [])
     if notes:
         with st.expander("数据范围与限制"):
@@ -308,6 +406,7 @@ def _render_itinerary_content(itinerary: dict | None) -> None:
     if sources:
         with st.expander("资料来源"):
             for source in sources:
+                st.caption(f"资料状态：{source.get('freshness') or '历史资料，时效性未核实'} · 查询时间：{source.get('retrieved_at') or '未知'} · 内容时间：{source.get('content_updated_at') or '未知'}")
                 score = source.get("score")
                 suffix = f" · 相关度 {score:.3f}" if isinstance(score, (int, float)) else ""
                 st.markdown(f"- **{source.get('title')}** — `{source.get('source')}`{suffix}")
@@ -319,9 +418,10 @@ def render_validation(validation: dict | None) -> None:
     score = validation.get("score", 0)
     passed = validation.get("passed", False)
     if passed:
-        st.success(f"Reviewer Agent 校验通过 · {score}/100")
+        st.success(f"程序规则检查通过 · {score}/100（非事实准确率）")
     else:
         st.warning(f"Reviewer Agent 发现需要关注的内容 · {score}/100")
+    st.info("此分数检查结构、天数和节奏；不代表地址、营业时间或价格已经官方核实。")
     for issue in validation.get("issues", []):
         st.markdown(f"- 问题：{issue}")
     for suggestion in validation.get("suggestions", []):
@@ -364,6 +464,23 @@ def render_input_form(models: dict) -> None:
                 help="点击选择日期；留空表示暂未确定出发日期。",
             )
             pace = st.select_slider("旅行节奏", options=["轻松", "平衡", "紧凑"], value="平衡")
+        with st.expander("出发地、交通与住宿（请补齐）", expanded=True):
+            trip_conditions = render_trip_conditions()
+            online_research = st.checkbox("联网查询目的地资料和天气", value=True,
+                                         help="向高德（已配置时）、Open-Meteo / OpenStreetMap 发送必要的城市、日期；不查询实时酒店房价或车票。")
+        with st.expander("参考单价（选填，有依据再填）"):
+            st.caption("留空表示待查询，0表示明确为0元。金额仅作为你提供的参考，不会标为供应商报价。")
+            assumptions = {}
+            for key, label in (
+                ("round_trip_per_person", "往返交通 / 人"),
+                ("hotel_per_room_night", "住宿 / 间 / 晚"),
+                ("food_per_person_day", "餐饮 / 人 / 天"),
+                ("local_transport_per_person_day", "市内交通 / 人 / 天"),
+                ("activities_per_person_total", "门票活动 / 人 / 全程"),
+                ("contingency_total", "机动金额 / 全程"),
+            ):
+                assumptions[key] = st.number_input(label, min_value=0.0, max_value=10000000.0, value=None)
+            assumptions["basis"] = st.text_input("参考单价依据", help="例如：某平台某日查询，或个人预估。请勿填写订单号等个人信息。")
         provider_options = ["ollama"]
         if models.get("deepseek_configured"):
             provider_options.append("deepseek")
@@ -385,6 +502,9 @@ def render_input_form(models: dict) -> None:
             "start_date": start_date.isoformat() if start_date else None,
             "ai_provider": provider,
             "ai_model": model,
+            **trip_conditions,
+            "online_research": online_research,
+            "cost_assumptions": assumptions,
         }
         try:
             result = api_post("/agent/runs", payload)
@@ -407,13 +527,17 @@ def render_missing_input(run: dict) -> None:
             updates["travel_days"] = st.number_input("旅行天数", min_value=1, max_value=30, value=3)
         if "budget" in missing:
             updates["budget"] = st.number_input("总预算 CNY", min_value=1.0, value=3000.0, step=500.0)
+        if any(k in missing for k in ("origin", "budget_scope", "transport_mode", "accommodation_level", "rooms", "nights")):
+            updates.update(render_trip_conditions(run.get("state") or run.get("input") or {}))
         submit = st.form_submit_button("提交信息并继续", type="primary")
     if submit:
-        api_post(
-            f"/agent/runs/{run['thread_id']}/resume",
-            {"action": "provide_info", "updates": updates, "feedback": ""},
-        )
-        st.rerun()
+        try:
+            api_post(f"/agent/runs/{run['thread_id']}/resume",
+                     {"action": "provide_info", "updates": updates, "feedback": ""})
+        except requests.RequestException as error:
+            st.error(request_error_message(error))
+        else:
+            st.rerun()
 
 
 def render_approval(run: dict) -> None:
@@ -609,6 +733,8 @@ def inject_style() -> None:
         [data-testid='stSidebar'] div[data-testid='stButton']:first-of-type button { background:linear-gradient(135deg,#f4a86e,#e36c42); color:#10241f; border-color:rgba(255,212,180,.55); }
         [data-testid='stMain'] [data-testid='stAlert'] { background:#103d30; border:1px solid #679e84; border-radius:14px; }
         [data-testid='stMain'] [data-testid='stAlert'] p,[data-testid='stMain'] [data-testid='stAlert'] li { color:#f5faf7 !important; }
+        [role='dialog'] { background:#eef4ef !important; color:#10251f; border:1px solid #aac3b4; }
+        [role='dialog'] h2,[role='dialog'] h3,[role='dialog'] [data-testid='stMarkdownContainer'] p { color:#10251f !important; }
         button:focus-visible, input:focus-visible, textarea:focus-visible { outline:3px solid #087f7b !important; outline-offset:2px; }
         @media(max-width:700px){
             .stApp{background-attachment:scroll;background-position:58% center}
@@ -639,6 +765,13 @@ def render_app() -> None:
         st.stop()
     with st.sidebar:
         st.markdown("### 任务历史")
+        try:
+            map_config = api_get("/agent/settings/amap")
+        except requests.RequestException:
+            map_config = {}
+        st.caption("高德地图：已配置" if map_config.get("configured") else "高德地图：未配置")
+        if st.button("配置高德地图", use_container_width=True):
+            render_amap_dialog()
         st.caption(f"当前用户：{USER_ID}")
         if st.button("开始一段新旅程", use_container_width=True):
             st.session_state.pop("thread_id", None)

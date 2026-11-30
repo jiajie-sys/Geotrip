@@ -12,6 +12,8 @@ from app.agent.state import GeoTripState
 from app.agent.tools import TOOL_REGISTRY
 from app.config import MAX_GRAPH_REVISIONS
 from app.services.agent_planner import generate_agent_itinerary
+from app.services.travel_evidence import ground_itinerary
+from app.schemas import AgentRunCreate
 
 
 STAGE_LABELS = {
@@ -114,14 +116,20 @@ def parse_request(state: GeoTripState) -> dict:
         destination = _parse_destination(text)
         if destination:
             update["destination"] = destination
+    if not state.get("origin"):
+        match = re.search(r"从\s*([\u4e00-\u9fffA-Za-z· -]{2,30}?)(?:出发|前往|去|到)", text)
+        if match:
+            update["origin"] = match.group(1).strip()
     if not state.get("travel_days"):
         days = _parse_days(text)
-        if days:
+        if days and 1 <= days <= 30:
             update["travel_days"] = days
     if not state.get("budget"):
         match = re.search(r"预算(?:为|是)?\s*([0-9,.]+)", text)
         if match:
-            update["budget"] = float(match.group(1).replace(",", ""))
+            parsed_budget = float(match.group(1).replace(",", ""))
+            if parsed_budget > 0:
+                update["budget"] = parsed_budget
     if not state.get("travelers"):
         match = re.search(r"(\d{1,2})\s*(?:人|位)", text)
         update["travelers"] = int(match.group(1)) if match else 1
@@ -142,8 +150,14 @@ def check_requirements(state: GeoTripState) -> dict:
         "destination": state.get("destination"),
         "travel_days": state.get("travel_days"),
         "budget": state.get("budget"),
+        "budget_scope": state.get("budget_scope"),
+        "accommodation_level": state.get("accommodation_level"),
     }
-    missing = [key for key, value in required.items() if value in (None, "", 0)]
+    if state.get("budget_scope") == "whole_trip":
+        required.update(origin=state.get("origin"), transport_mode=state.get("transport_mode"))
+    if state.get("accommodation_level") not in (None, "none"):
+        required.update(rooms=state.get("rooms"), nights=state.get("nights"))
+    missing = [key for key, value in required.items() if value is None or value == "" or (key != "nights" and value == 0)]
     _complete(state, stage, {"missing": missing})
     return {"missing_requirements": missing, "current_stage": stage}
 
@@ -159,7 +173,8 @@ def request_user_input(state: GeoTripState) -> dict:
         "type": "requirements",
         "message": "继续规划前需要补充必要信息。",
         "missing_fields": missing,
-        "accepted_fields": ["destination", "travel_days", "budget", "travelers", "start_date", "travel_preferences", "constraints"],
+        "accepted_fields": ["destination", "travel_days", "budget", "travelers", "start_date", "travel_preferences", "constraints",
+                            "origin", "budget_scope", "transport_mode", "accommodation_level", "rooms", "nights", "cost_assumptions"],
     }
     repository.update_run(
         state["thread_id"], status="waiting_input", current_stage=stage, interrupt=[payload]
@@ -172,6 +187,11 @@ def request_user_input(state: GeoTripState) -> dict:
     updates = response.get("updates", response) if isinstance(response, dict) else {}
     allowed = set(payload["accepted_fields"])
     result = {key: value for key, value in updates.items() if key in allowed}
+    validated = AgentRunCreate.model_validate({
+        **{key: value for key, value in state.items() if key in AgentRunCreate.model_fields},
+        **result,
+    }).model_dump(mode="json")
+    result = {key: validated[key] for key in result}
     result.update({"current_stage": stage, "missing_requirements": []})
     repository.update_run(state["thread_id"], status="running", current_stage=stage)
     repository.append_event(state["thread_id"], "run_resumed", stage, {"updated_fields": sorted(result)})
@@ -189,16 +209,15 @@ def load_preferences(state: GeoTripState) -> dict:
 def retrieve_knowledge(state: GeoTripState) -> dict:
     stage = "retrieve_knowledge"
     _start(state, stage)
-    result = _invoke_tool(
-        state,
-        "retrieve_travel_knowledge",
-        {
+    try:
+        result = _invoke_tool(state, "retrieve_travel_knowledge", {
             "query": state["original_request"],
             "destination": state.get("destination", ""),
             "theme": " ".join(state.get("travel_preferences", [])),
             "top_k": 4,
-        },
-    )
+        })
+    except Exception:
+        result = {"documents": []}
     documents = result.get("documents", [])
     _complete(state, stage, {"document_count": len(documents)})
     return {"retrieved_documents": documents, "current_stage": stage}
@@ -219,30 +238,47 @@ def gather_external_data(state: GeoTripState) -> dict:
             "total_budget": state["budget"],
             "travel_days": state["travel_days"],
             "travelers": state.get("travelers", 1),
+            "budget_scope": state.get("budget_scope"),
+            "rooms": state.get("rooms"),
+            "nights": 0 if state.get("accommodation_level") == "none" else state.get("nights"),
+            "cost_assumptions": state.get("cost_assumptions") or {},
         },
     )
-    start_date = state.get("start_date")
-    if start_date:
-        weather = _invoke_tool(
-            state,
-            "get_weather",
-            {"city": destination, "target_date": date.fromisoformat(start_date)},
-        )
-    else:
-        weather = {
-            "available": False,
-            "realtime": False,
-            "reason": "未提供出发日期，未查询天气。",
-        }
+    online = _invoke_tool(state, "research_destination_online", {
+        "destination": destination, "enabled": state.get("online_research", True),
+    })
+    weather = _invoke_tool(state, "get_trip_weather", {
+        "destination": destination, "start_date": state.get("start_date"),
+        "travel_days": state["travel_days"], "enabled": state.get("online_research", True),
+    })
     external_data = {
         "destination": destination_data,
         "attractions": attractions,
         "budget": budget,
         "weather": weather,
+        "online_places": online,
         "route": {"available": False, "reason": "未配置地图路线 API。"},
         "accommodation": {"available": False, "reason": "未配置住宿实时报价服务。"},
-        "transport": {"available": False, "reason": "未配置交通实时报价服务。"},
+        "transport": {"available": False, "reason": "未配置车次、航班或路线报价服务；请在官方渠道按出发地和日期查询。",
+                      "origin": state.get("origin"), "destination": destination,
+                      "mode": state.get("transport_mode"), "departure_date": state.get("start_date"),
+                      "official_channels": [
+                          {"title": "铁路12306（自行输入路线与日期）", "url": "https://www.12306.cn/"},
+                          {"title": "中国国航（自行输入路线与日期）", "url": "https://www.airchina.com.cn/"},
+                      ]},
     }
+    if state.get("online_research", True):
+        from app.services import amap
+        if amap.get_key():
+            try:
+                result = amap.research_route(
+                    state.get("origin"), destination, state.get("transport_mode"),
+                    state.get("start_date"), online.get("location"),
+                )
+                result["official_channels"] = external_data["transport"]["official_channels"]
+                external_data["transport"] = result
+            except amap.AmapError as error:
+                external_data["transport"]["reason"] = str(error)
     _complete(
         state,
         stage,
@@ -262,7 +298,7 @@ def gather_external_data(state: GeoTripState) -> dict:
 def generate_itinerary(state: GeoTripState) -> dict:
     stage = "generate_itinerary"
     _start(state, stage)
-    itinerary = generate_agent_itinerary(state)
+    itinerary = ground_itinerary(generate_agent_itinerary(state), state)
     _complete(state, stage, {"day_count": len(itinerary.get("days", []))})
     return {"itinerary_draft": itinerary, "current_stage": stage}
 
@@ -298,7 +334,7 @@ def revise_itinerary(state: GeoTripState) -> dict:
     feedback = state.get("user_feedback", "").strip()
     if not feedback:
         feedback = "\n".join(validation.get("issues", []) + validation.get("suggestions", []))
-    itinerary = generate_agent_itinerary(state, feedback=feedback)
+    itinerary = ground_itinerary(generate_agent_itinerary(state, feedback=feedback), state)
     revision_count = state.get("revision_count", 0) + 1
     _complete(state, stage, {"revision_count": revision_count})
     return {

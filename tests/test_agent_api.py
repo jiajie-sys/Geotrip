@@ -70,6 +70,10 @@ def fake_itinerary(state, feedback=""):
 
 
 def fake_tool(state, name, arguments):
+    if name == "research_destination_online":
+        return {"available": False, "reason": "offline test", "realtime": False}
+    if name == "get_trip_weather":
+        return {"available": False, "reason": "offline test", "realtime": False}
     if name == "get_user_preferences":
         return {}
     if name == "retrieve_travel_knowledge":
@@ -90,6 +94,8 @@ def fake_tool(state, name, arguments):
 
 
 def test_api_interrupt_ownership_resume_and_idempotent_save(tmp_path, monkeypatch):
+    from app.services import amap
+    monkeypatch.setattr(amap, "get_key", lambda: "")
     monkeypatch.setattr(repository, "BUSINESS_DATABASE_PATH", tmp_path / "business.db")
     monkeypatch.setattr(agent_api, "CHECKPOINT_DATABASE_PATH", tmp_path / "checkpoints.db")
     monkeypatch.setattr(nodes, "generate_agent_itinerary", fake_itinerary)
@@ -109,6 +115,7 @@ def test_api_interrupt_ownership_resume_and_idempotent_save(tmp_path, monkeypatc
             "destination",
             "travel_days",
             "budget",
+            "budget_scope", "accommodation_level",
         }
 
         created = client.post(
@@ -119,6 +126,7 @@ def test_api_interrupt_ownership_resume_and_idempotent_save(tmp_path, monkeypatc
                 "destination": "Iceland",
                 "travel_days": 3,
                 "budget": 2000,
+                "budget_scope": "destination_only", "accommodation_level": "none",
             },
         )
         thread_id = created.json()["thread_id"]
@@ -150,6 +158,8 @@ def test_api_interrupt_ownership_resume_and_idempotent_save(tmp_path, monkeypatc
 
 @pytest.fixture
 def agent_client(tmp_path, monkeypatch):
+    from app.services import amap
+    monkeypatch.setattr(amap, "get_key", lambda: "")
     monkeypatch.setattr(repository, "BUSINESS_DATABASE_PATH", tmp_path / "business.db")
     monkeypatch.setattr(agent_api, "CHECKPOINT_DATABASE_PATH", tmp_path / "checkpoints.db")
     monkeypatch.setattr(nodes, "generate_agent_itinerary", fake_itinerary)
@@ -166,6 +176,8 @@ def test_structured_only_request_reaches_approval(agent_client, request_text):
         "travelers": 2, "travel_preferences": ["历史文化", "摄影", "博物馆"],
         "constraints": {"pace": "balanced"}, "start_date": None,
         "ai_provider": "ollama", "ai_model": "gemma4:e4b-it-q4_K_M",
+        "budget_scope": "whole_trip", "origin": "上海", "transport_mode": "train",
+        "accommodation_level": "midrange", "rooms": 1, "nights": 6, "online_research": False,
     }
     if request_text is not None:
         payload["original_request"] = request_text
@@ -191,7 +203,8 @@ def test_partial_structured_request_asks_for_missing_fields(agent_client):
     response = agent_client.post(
         "/api/v1/agent/runs",
         headers={"X-User-ID": "test-user"},
-        json={"destination": " 北京 ", "start_date": "2027-01-02"},
+        json={"destination": " 北京 ", "start_date": "2027-01-02",
+              "budget_scope": "destination_only", "accommodation_level": "none"},
     )
     assert response.status_code == 202
     run = wait_for_status(agent_client, response.json()["thread_id"], "waiting_input")
@@ -215,4 +228,39 @@ def test_invalid_request_does_not_create_a_task(agent_client, payload):
     assert agent_client.get(
         "/api/v1/agent/runs", headers={"X-User-ID": "test-user"}
     ).json()["runs"] == []
+
+
+def test_full_trip_asks_origin_and_stay_then_resumes_with_validated_inputs(agent_client):
+    created = agent_client.post(
+        "/api/v1/agent/runs", headers={"X-User-ID": "test-user"}, json={
+            "destination": "北京", "travel_days": 5, "budget": 8000,
+            "budget_scope": "whole_trip", "accommodation_level": "midrange",
+            "online_research": False,
+        },
+    )
+    thread_id = created.json()["thread_id"]
+    run = wait_for_status(agent_client, thread_id, "waiting_input")
+    assert set(run["interrupt"][0]["missing_fields"]) == {"origin", "transport_mode", "rooms", "nights"}
+    invalid = agent_client.post(
+        f"/api/v1/agent/runs/{thread_id}/resume",
+        headers={"X-User-ID": "test-user"},
+        json={"action": "provide_info", "updates": {"nights": -1}},
+    )
+    assert invalid.status_code == 422
+    assert agent_client.get(f"/api/v1/agent/runs/{thread_id}", headers={"X-User-ID": "test-user"}).json()["status"] == "waiting_input"
+    accepted = agent_client.post(
+        f"/api/v1/agent/runs/{thread_id}/resume", headers={"X-User-ID": "test-user"},
+        json={"action": "provide_info", "updates": {
+            "origin": "上海", "transport_mode": "train", "rooms": 1, "nights": 4,
+            "cost_assumptions": {"hotel_per_room_night": 300, "basis": "个人预估"},
+        }},
+    )
+    assert accepted.status_code == 202
+    run = wait_for_status(agent_client, thread_id, "waiting_approval")
+    plan = run["state"]["itinerary_draft"]
+    assert plan["trip_context"]["origin"] == "上海"
+    assert plan["budget"]["accommodation"] == 1200
+    assert plan["budget"]["estimated_total"] is None
+    assert plan["days"][0]["activities"][0]["estimated_cost"] is None
+    assert run["itinerary"] is None
 

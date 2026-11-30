@@ -8,6 +8,9 @@ from contextlib import asynccontextmanager
 import aiosqlite
 from fastapi import FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, SecretStr
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from app.agent import repository
@@ -51,6 +54,40 @@ app = FastAPI(
     description="RAG + LangGraph + Tool Calling + Multi-Agent 旅行规划系统",
     lifespan=lifespan,
 )
+
+
+class AmapConfiguration(BaseModel):
+    api_key: SecretStr
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, error: RequestValidationError):
+    if request.url.path == "/api/v1/agent/settings/amap":
+        return JSONResponse(status_code=422, content={"detail": "请填写有效的高德 Web 服务 Key。"})
+    from fastapi.exception_handlers import request_validation_exception_handler
+    return await request_validation_exception_handler(request, error)
+
+
+@app.get("/api/v1/agent/settings/amap")
+def amap_configuration_status(request: Request):
+    from app.services import amap
+    return {"configured": bool(amap.get_key()),
+            "can_save": bool(request.client and request.client.host in {"127.0.0.1", "::1"}),
+            "provider": "高德 Web 服务"}
+
+
+@app.post("/api/v1/agent/settings/amap")
+def save_amap_configuration(body: AmapConfiguration, request: Request):
+    if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+        raise HTTPException(status_code=403, detail="配置入口仅支持本机访问；容器/远程部署请在服务端环境配置。")
+    from app.services import amap
+    try:
+        amap.save_key(body.api_key.get_secret_value())
+    except amap.AmapError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+    except OSError:
+        raise HTTPException(status_code=500, detail="无法保存本地配置，请检查项目目录权限。")
+    return {"configured": True}
 
 
 def get_service(request: Request) -> AgentService:
@@ -153,6 +190,15 @@ async def resume_agent_run(
     user_id: str = Header(DEFAULT_USER_ID, alias="X-User-ID"),
 ):
     user_id = normalize_user_id(user_id)
+    if body.action == "provide_info":
+        run = get_service(request).get_run(thread_id, user_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Agent 任务不存在")
+        from pydantic import ValidationError
+        try:
+            AgentRunCreate.model_validate({**run["input"], **(run.get("state") or {}), **body.updates})
+        except ValidationError:
+            raise HTTPException(status_code=422, detail="补充信息格式无效，请检查天数、金额、住宿和交通条件。")
     try:
         return get_service(request).resume_run(thread_id, user_id, body)
     except KeyError as error:
