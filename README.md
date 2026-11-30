@@ -1,622 +1,55 @@
-# 🌍 GeoTrip
+# GeoTrip Agent
 
-> An AI-powered outdoor travel planning assistant with RAG, structured destination data, weather awareness, and dynamic itinerary replanning.
+基于 **RAG + LangGraph + Tool Calling + Multi-Agent** 的智能旅行规划系统。
 
-GeoTrip 是一个基于大语言模型的 AI 户外旅行规划助手。
+GeoTrip V2 使用 Supervisor 编排 Research、Planner、Reviewer 三个专业子图，能够发现缺失信息、检索知识、调用真实工具、生成并校验行程、暂停等待用户确认，再幂等保存结果。旧旅行接口不再暴露。
 
-用户输入目的地、出发日期、旅行天数、预算、交通方式和旅行偏好后，GeoTrip 会结合旅行知识库、结构化景点数据、天气信息和大语言模型生成个性化行程，并在天气风险发生变化时自动评估风险并重新规划行程。
+## 核心能力
 
-与单纯依赖 Prompt 生成旅行计划不同，GeoTrip 尝试构建一个完整的：
+- FastAPI Agent Runs API 与 SSE 事件流。
+- LangGraph StateGraph、条件边、子图、Checkpoint。
+- `interrupt()` + `Command(resume=...)` 人工确认。
+- Async SQLite Checkpointer，重启后可恢复任务。
+- Sentence Transformers + FAISS RAG，返回来源和相关度。
+- LangChain StructuredTool 注册表与 Pydantic 参数校验。
+- Open-Meteo 真实天气；未配置服务明确降级，不伪造数据。
+- Streamlit Agent 工作台：进度、事件、草稿、校验、确认、修改、历史。
+- 用户任务所有权检查与 thread_id 幂等保存。
 
-**LLM Planning → External Information → Risk Evaluation → Dynamic Replanning**
-
-闭环。
-
----
-
-## ✨ Features
-
-### 🤖 AI Travel Planning
-
-根据用户提供的：
-
-- 目的地
-- 出发日期
-- 旅行天数
-- 预算
-- 交通方式
-- 兴趣偏好
-
-GeoTrip 自动生成结构化的逐日旅行计划。
-
-生成结果经过 Pydantic 数据模型验证，以保证输出结构能够被后端、数据库和前端稳定使用。
-
----
-
-### 📚 RAG Knowledge Retrieval
-
-GeoTrip 使用 RAG（Retrieval-Augmented Generation）增强旅行规划。
-
-知识库文本经过：
+## 架构
 
 ```text
-Travel Knowledge
-      ↓
-Text Chunking
-      ↓
-Sentence Transformer
-      ↓
-Embedding
-      ↓
-FAISS Vector Index
-      ↓
-Top-K Retrieval
-      ↓
-LLM Context
+Streamlit Agent Workspace
+          │
+          ▼
+FastAPI /api/v1/agent/*
+          │
+          ▼
+LangGraph Supervisor
+  ├── Research Agent ── RAG / Places / Weather / Budget
+  ├── Planner Agent ─── Ollama or DeepSeek
+  └── Reviewer Agent ── deterministic validation
+          │
+          ▼
+Human Approval ──> Idempotent Save
+          │
+          ├── data/geotrip.db
+          └── data/agent_checkpoints.sqlite
 ```
 
-系统使用向量检索获取与目的地、季节和旅行需求相关的知识，并将检索结果作为上下文提供给 LLM。
+详细说明见 [架构文档](docs/ARCHITECTURE.md) 和 [LangGraph 学习指南](docs/LEARNING_GUIDE.md)。
 
-这能够减少完全依赖模型内部知识造成的幻觉，同时允许系统接入自定义旅行知识。
+## 环境
 
----
+- Python 3.13（项目 `.venv` 与 Docker 基线）
+- Ollama 本地模型或 DeepSeek
+- Windows / Linux / Docker
 
-### 📍 Structured Places Retrieval
+依赖已经在 `requirements.txt` 固定版本。
 
-除了非结构化 RAG 知识库之外，GeoTrip 还维护了一套轻量级结构化景点数据。
+## 配置
 
-景点数据存储在：
-
-```text
-data/places/attractions.json
-```
-
-每个景点可以包含：
-
-- attraction name
-- country
-- city
-- attraction type
-- tags
-- recommended duration
-
-系统通过 Places Tool 根据目的地搜索相关景点，并将结果加入旅行规划上下文。
-
-因此 GeoTrip 的旅行规划信息来源不再只有 LLM 和向量知识库，而是同时结合：
-
-```text
-Unstructured Knowledge
-        +
-Structured Places Data
-        +
-Weather Information
-        ↓
-Planning Context
-        ↓
-Selected Ollama / compatible LLM
-```
-
----
-
-### 🌦 Weather-aware Planning
-
-GeoTrip 接入天气服务获取旅行日期附近的天气信息。
-
-当旅行日期位于可用天气预报范围内时，系统会将：
-
-- 降水概率
-- 风速
-- 最低温度
-- 最高温度
-
-等天气信息加入旅行规划上下文。
-
-LLM 可以据此生成更符合实际环境的旅行计划。
-
----
-
-### ⚠️ Weather Risk Evaluation
-
-系统不会直接让 LLM 决定是否需要重新规划。
-
-GeoTrip 首先通过确定性的风险规则对天气进行评估：
-
-```text
-Weather Data
-     ↓
-Risk Evaluation
-     ↓
-Low / Medium / High
-     ↓
-Need Replanning?
-```
-
-只有达到高风险条件时，系统才会触发重新规划。
-
-这种设计将：
-
-**确定性规则判断**
-
-与
-
-**LLM 生成能力**
-
-进行组合，使系统行为更加稳定和可解释。
-
----
-
-### 🔄 Dynamic Replanning
-
-当检测到高风险天气时，GeoTrip 会：
-
-```text
-Original Plan V1
-       ↓
-Weather Risk Detection
-       ↓
-Retrieve Relevant Knowledge
-       ↓
-LLM Replanning
-       ↓
-Updated Plan V2
-```
-
-重新规划后的行程会保存为新的版本，而不会覆盖原始行程。
-
-这样系统不仅能够生成旅行计划，还能够根据外部环境变化动态调整计划。
-
----
-
-### 🕓 Trip Version History
-
-GeoTrip 支持保存旅行计划版本。
-
-例如：
-
-```text
-Version 1
-Original AI-generated itinerary
-
-        ↓ Weather changes
-
-Version 2
-Weather-aware replanned itinerary
-```
-
-系统可以查询不同版本，并比较两个版本之间的变化。
-
----
-
-### 🔍 Version Comparison
-
-系统可以自动分析两个旅行计划版本中的：
-
-- 保留活动
-- 删除活动
-- 新增活动
-- 修改天数
-
-从而直观展示重新规划前后的差异。
-
----
-
-### 🖥 Streamlit Frontend
-
-GeoTrip 提供 Streamlit Web 界面。
-
-用户可以直接在浏览器中：
-
-1. 输入旅行需求
-2. 生成 AI 行程
-3. 查看旅行计划
-4. 模拟天气变化
-5. 触发动态重新规划
-6. 查看 V1 / V2 行程
-7. 比较不同版本
-
----
-
-## 🏗 Architecture
-
-```text
-                     ┌──────────────────────┐
-                     │      Streamlit       │
-                     │       Frontend       │
-                     └──────────┬───────────┘
-                                │ HTTP
-                                ▼
-                     ┌──────────────────────┐
-                     │       FastAPI        │
-                     │       Backend        │
-                     └──────────┬───────────┘
-                                │
-        ┌───────────────────────┼───────────────────────┐
-        │                       │                       │
-        ▼                       ▼                       ▼
- ┌─────────────┐         ┌─────────────┐         ┌─────────────┐
- │     RAG     │         │   Places    │         │   Weather   │
- │  Retrieval  │         │    Tool     │         │    Tool     │
- └──────┬──────┘         └──────┬──────┘         └──────┬──────┘
-        │                       │                       │
-        ▼                       ▼                       ▼
- ┌─────────────┐         ┌─────────────┐         ┌─────────────┐
- │    FAISS    │         │ Attractions │         │Weather Risk │
- │Vector Store │         │    JSON     │         │ Evaluation  │
- └──────┬──────┘         └──────┬──────┘         └──────┬──────┘
-        │                       │                       │
-        └───────────────────────┼───────────────────────┘
-                                │
-                                ▼
-                         ┌─────────────┐
-                         │ Selected LLM│
-                         │  Planning   │
-                         └──────┬──────┘
-                                │
-                                ▼
-                         ┌─────────────┐
-                         │   SQLite    │
-                         │  Database   │
-                         └─────────────┘
-```
-
----
-
-## 🧠 Core Workflow
-
-GeoTrip 的核心流程：
-
-```text
-User Travel Request
-        ↓
-FastAPI Backend
-        ↓
-┌───────────────────────────────┐
-│                               │
-▼                               ▼
-RAG Retrieval              Places Retrieval
-│                               │
-└──────────────┬────────────────┘
-               ↓
-        Weather Retrieval
-               ↓
-        Prompt Construction
-               ↓
-          Selected LLM
-               ↓
-      Structured Trip Plan
-               ↓
-      Pydantic Validation
-               ↓
-       SQLite Persistence
-               ↓
-   Weather Risk Evaluation
-               ↓
-           High Risk?
-        ┌──────┴──────┐
-        │             │
-       No            Yes
-        │             ↓
-   Keep Plan      RAG Retrieval
-                      ↓
-                LLM Replanning
-                      ↓
-                Trip Version V2
-                      ↓
-               Version Comparison
-```
-
-GeoTrip 的核心设计思路可以概括为：
-
-```text
-Retrieve
-   ↓
-Plan
-   ↓
-Validate
-   ↓
-Persist
-   ↓
-Evaluate
-   ↓
-Replan
-```
-## 🖼️ Demo
-
-### AI Travel Planning
-
-GeoTrip combines user preferences, travel knowledge, structured destination data and weather information to generate a personalized travel plan.
-
-![GeoTrip V1 Travel Plan](docs/images/geotrip-v1.png)
-
-### Weather Risk Simulation
-
-The original plan incorporates real weather information. A dedicated demo mode can simulate sudden extreme weather conditions to demonstrate GeoTrip's weather-risk evaluation pipeline.
-
-![GeoTrip Weather Risk Demo](docs/images/geotrip-weather-demo.png)
-
-### Weather-Aware Dynamic Replanning
-
-When the weather-risk score reaches the replanning threshold, GeoTrip generates a new itinerary adapted to the changed conditions.
-
-![GeoTrip V2 Replanning](docs/images/geotrip-v2.png)
-
-### Trip Version Comparison
-
-GeoTrip stores multiple itinerary versions and compares the original and replanned trips, highlighting removed, added and changed activities.
-
-![GeoTrip Version Comparison](docs/images/geotrip-version-compare.png)
----
-
-## 🛠 Tech Stack
-
-| Category | Technology |
-|---|---|
-| Language | Python |
-| Backend | FastAPI |
-| Frontend | Streamlit |
-| LLM | DeepSeek for existing keyed installations; local Ollama selectable |
-| RAG | Sentence Transformers |
-| Vector Database | FAISS |
-| Structured Data | JSON |
-| Database | SQLite |
-| Validation | Pydantic |
-| Weather | Open-Meteo |
-| HTTP Client | Requests |
-| Testing | Pytest |
-| Containerization | Docker / Docker Compose |
-| Version Control | Git / GitHub |
-
----
-
-## 📁 Project Structure
-
-```text
-GeoTrip/
-│
-├── app/
-│   ├── main.py
-│   ├── schemas.py
-│   ├── prompts.py
-│   │
-│   ├── services/
-│   │   ├── planner.py
-│   │   ├── replanner.py
-│   │   └── version_compare.py
-│   │
-│   ├── rag/
-│   │   ├── knowledge_loader.py
-│   │   ├── retriever.py
-│   │   └── faiss_store.py
-│   │
-│   └── tools/
-│       ├── places.py
-│       ├── weather.py
-│       └── weather_risk.py
-│
-├── frontend/
-│   └── app.py
-│
-├── data/
-│   ├── knowledge/
-│   │   ├── iceland.md
-│   │   ├── japan.md
-│   │   ├── norway.md
-│   │   └── universal_travel.md
-│   │
-│   └── places/
-│       └── attractions.json
-│
-├── scripts/
-│   ├── build_index.py
-│   └── test_rag.py
-│
-├── tests/
-│   ├── test_weather_risk.py
-│   └── test_version_compare.py
-│
-├── Dockerfile
-├── docker-compose.yml
-├── .dockerignore
-├── requirements.txt
-└── README.md
-```
-
----
-
-## 📚 Knowledge Base & Retrieval
-
-GeoTrip combines unstructured travel knowledge with structured destination data to provide richer context for itinerary generation.
-
-### Travel Knowledge Base
-
-Destination-specific travel knowledge is stored as Markdown documents under:
-
-```text
-data/knowledge/
-├── iceland.md
-├── japan.md
-├── norway.md
-└── universal_travel.md
-```
-
-The knowledge base contains information such as:
-
-- seasonal travel conditions
-- outdoor activities
-- transportation
-- equipment recommendations
-- weather considerations
-- safety advice
-- general travel guidelines
-
-During index construction, the documents are split into chunks and converted into vector embeddings using Sentence Transformers.
-
-The embeddings are stored in a FAISS vector index and retrieved using semantic similarity.
-
-```text
-Travel Documents
-      ↓
-Knowledge Loader
-      ↓
-Text Chunking
-      ↓
-Sentence Transformer
-      ↓
-Vector Embeddings
-      ↓
-FAISS Index
-      ↓
-Top-K Retrieval
-      ↓
-LLM Planning Context
-```
-
-This design allows the travel knowledge base to be updated independently from the LLM.
-
-New destination knowledge can be added by extending the Markdown documents and rebuilding the vector index.
-
----
-
-### Structured Places Data
-
-GeoTrip also contains a lightweight structured attraction dataset:
-
-```text
-data/places/attractions.json
-```
-
-The Places Tool searches destination-specific attractions and provides structured information such as:
-
-```text
-Attraction Name
-Country
-City
-Type
-Tags
-Recommended Days
-```
-
-Example conceptual record:
-
-```json
-{
-  "name": "Golden Circle",
-  "country": "Iceland",
-  "city": "Reykjavik",
-  "type": "road trip",
-  "tags": [
-    "waterfall",
-    "geothermal",
-    "nature"
-  ],
-  "recommended_days": 1
-}
-```
-
-Structured attraction information is combined with RAG context before itinerary generation.
-
-This creates two complementary retrieval paths:
-
-```text
-                  User Request
-                       ↓
-          ┌────────────┴────────────┐
-          │                         │
-          ▼                         ▼
-  Semantic Retrieval       Structured Retrieval
-          │                         │
-          ▼                         ▼
-   FAISS Knowledge             Places Tool
-          │                         │
-          └────────────┬────────────┘
-                       ↓
-                 Prompt Context
-                       ↓
-                  Selected LLM
-                       ↓
-              Structured Itinerary
-```
-
-RAG is better suited for retrieving descriptive travel knowledge, while structured Places data provides explicit destination entities and attributes.
-
----
-
-### Retrieval Verification
-
-A lightweight retrieval test script is provided:
-
-```bash
-python -m scripts.test_rag
-```
-
-It can be used to inspect retrieved knowledge chunks and verify whether the FAISS index returns destination-relevant context.
-
-The retrieval pipeline has been manually tested using destination and seasonal travel queries.
-
-For example, queries about Iceland can retrieve relevant information concerning:
-
-- seasonal conditions
-- October travel
-- equipment recommendations
-- outdoor safety
-- weather conditions
-
-This provides a simple way to inspect retrieval quality while developing the knowledge base.
-
----
-
-## 🔨 Building the RAG Index
-
-When travel knowledge is modified, the FAISS index can be rebuilt with:
-
-```bash
-python -m scripts.build_index
-```
-
-The process is:
-
-```text
-Markdown Knowledge
-        ↓
-Load Documents
-        ↓
-Chunk Documents
-        ↓
-Generate Embeddings
-        ↓
-Normalize Embeddings
-        ↓
-Build FAISS Index
-        ↓
-Persist Index
-```
-
-After rebuilding the index, retrieval can be verified using:
-
-```bash
-python -m scripts.test_rag
-```
-
----
-
-## 🚀 Running with Docker
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/jiajie-sys/Geotrip.git
-cd Geotrip
-```
-
-### 2. Configure the model service
-
-Existing installations with `DEEPSEEK_API_KEY` in `.env` continue to use
-`deepseek-flash` by default. The sidebar lets you switch between DeepSeek Flash,
-DeepSeek V4 Pro, and installed Ollama models. The old `deepseek-chat` name is
-mapped to Flash for existing saved itineraries. Weather, place search, and the
-decision to replan run in Python before the selected model generates the itinerary.
-
-For a new local-only setup, start Ollama and copy `.env.example` to `.env`:
+复制 `.env.example` 为 `.env`。本地 Ollama 示例：
 
 ```env
 LLM_PROVIDER=ollama
@@ -627,419 +60,70 @@ LLM_MODEL=qwen3:8b
 LLM_TIMEOUT=180
 ```
 
-To make DeepSeek the default explicitly, set `LLM_PROVIDER=deepseek`,
-`LLM_MODEL=deepseek-flash` (or `deepseek-v4-pro`), and `DEEPSEEK_API_KEY` in `.env`. The web interface
-reads local models from Ollama. Docker Compose reaches Ollama through
-`host.docker.internal` on Windows; the DeepSeek key remains available to the
-backend through `.env`.
+DeepSeek 需要显式配置 `DEEPSEEK_API_KEY`。不要提交 `.env`。
 
-> `.env` is excluded from Git. Never commit a real remote-service API key.
+## 本地启动
 
-### 3. Build containers
+```powershell
+cd D:\AAAProject\Geotrip
 
-```bash
-docker compose build
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m scripts.build_index
+
+# 终端 1
+.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
+
+# 终端 2
+.venv\Scripts\streamlit.exe run frontend/app.py --server.port 8501
 ```
 
-The Docker image uses CPU-based PyTorch for embedding inference, so a CUDA-capable GPU is not required to run GeoTrip.
+- 前端：<http://127.0.0.1:8501>
+- API 文档：<http://127.0.0.1:8000/docs>
+- 健康检查：<http://127.0.0.1:8000/api/v1/health>
 
-### 4. Start GeoTrip
+## Docker
 
-```bash
+```powershell
+docker compose build
 docker compose up
 ```
 
-The first startup may take additional time while the Sentence Transformer model is downloaded and initialized.
+Compose 把 `data/` 挂载到后端容器，因此业务数据库、FAISS 和 Checkpoint 可以持久化。Docker Desktop 需要先正常运行。
 
-After startup:
+## API
 
-Frontend:
+| 方法 | 路径 | 功能 |
+|---|---|---|
+| POST | `/api/v1/agent/runs` | 创建规划任务 |
+| GET | `/api/v1/agent/runs` | 查询历史任务 |
+| GET | `/api/v1/agent/runs/{thread_id}` | 查询状态与结果 |
+| GET | `/api/v1/agent/runs/{thread_id}/events` | SSE 事件流 |
+| POST | `/api/v1/agent/runs/{thread_id}/resume` | 补充信息、确认、修改 |
+| GET | `/api/v1/agent/models` | 模型列表 |
+| GET | `/api/v1/agent/tools` | 工具列表 |
 
-```text
-http://localhost:8501
+本地默认用户为 `local-user`。API 可通过 `X-User-ID` 区分任务；生产环境必须使用真实认证替换客户端 Header。
+
+## 测试
+
+```powershell
+.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
 ```
 
-FastAPI Swagger:
-
-```text
-http://localhost:8000/docs
-```
-
-### 5. Stop GeoTrip
-
-Press:
-
-```text
-Ctrl + C
-```
-
-or run:
-
-```bash
-docker compose down
-```
-
----
-
-## 💻 Running Locally
-
-GeoTrip can also be run without Docker.
-
-### Start Backend
-
-```bash
-uvicorn app.main:app --reload
-```
-
-Backend API:
-
-```text
-http://127.0.0.1:8000
-```
-
-Swagger:
-
-```text
-http://127.0.0.1:8000/docs
-```
-
-### Start Frontend
-
-Open another terminal and run:
-
-```bash
-streamlit run frontend/app.py
-```
-
-Frontend:
-
-```text
-http://localhost:8501
-```
-
----
-
-## 🧪 Testing
-
-Run unit tests:
-
-```bash
-pytest
-```
-
-Current tests cover core deterministic components including:
-
-```text
-Weather Risk Evaluation
-Version Comparison
-```
-
-The current test suite verifies multiple risk levels and itinerary comparison behavior.
-
-RAG retrieval can additionally be inspected with:
-
-```bash
-python -m scripts.test_rag
-```
-
----
-
-## 🔌 API
-
-GeoTrip exposes REST APIs through FastAPI.
-
-Main endpoints include:
-
-```text
-POST   /api/v1/trips/plan
-
-GET    /api/v1/trips/{trip_id}
-
-PATCH  /api/v1/trips/{trip_id}/budget
-
-DELETE /api/v1/trips/{trip_id}
-
-POST   /api/v1/trips/{trip_id}/replan
-
-GET    /api/v1/trips/{trip_id}/versions
-
-GET    /api/v1/trips/{trip_id}/versions/{version}
-
-GET    /api/v1/trips/{trip_id}/versions/compare
-```
-
-Interactive API documentation is available through Swagger:
-
-```text
-http://localhost:8000/docs
-```
-
----
-
-## 💡 Design Decisions
-
-### Why RAG instead of pure prompting?
-
-Pure LLM generation depends heavily on model knowledge and may produce inaccurate or generic destination-specific information.
-
-GeoTrip retrieves relevant travel knowledge before generation and injects it into the planning context.
-
-This allows the system to use an independently maintained travel knowledge base rather than relying entirely on the model's internal knowledge.
-
----
-
-### Why combine RAG with structured Places data?
-
-Vector retrieval is suitable for semantic knowledge such as:
-
-```text
-seasonal conditions
-travel advice
-equipment recommendations
-safety information
-```
-
-However, attractions are naturally structured entities.
-
-For example:
-
-```text
-name
-country
-city
-type
-tags
-recommended duration
-```
-
-GeoTrip therefore separates these two information sources:
-
-```text
-Travel Knowledge → RAG / FAISS
-
-Attraction Data → Structured Places Tool
-```
-
-Both are then combined during prompt construction.
-
-This keeps the system simple while allowing different information types to use appropriate retrieval methods.
-
----
-
-### Why not let the LLM decide weather risk?
-
-Risk evaluation should be predictable.
-
-GeoTrip therefore uses deterministic rules to decide whether replanning is required and uses the LLM only for generating the new itinerary.
-
-This separates:
-
-```text
-Decision Logic → Deterministic Program
-
-Content Generation → LLM
-```
-
-The LLM does not independently decide whether a high-risk weather condition should trigger replanning.
-
----
-
-### Why store itinerary versions?
-
-Dynamic travel planning should preserve history.
-
-Instead of replacing the original itinerary, GeoTrip stores replanned itineraries as new versions.
-
-For example:
-
-```text
-V1
-Original itinerary
-       ↓
-Weather changes
-       ↓
-Risk evaluation
-       ↓
-V2
-Replanned itinerary
-```
-
-This makes changes traceable and allows the frontend or API to compare different planning results.
-
----
-
-### Why validate LLM output?
-
-LLM output is probabilistic and may occasionally contain malformed JSON or unexpected structures.
-
-GeoTrip therefore validates generated plans using Pydantic before accepting them.
-
-Conceptually:
-
-```text
-LLM Response
-     ↓
-JSON Parsing
-     ↓
-Pydantic Validation
-     ↓
-Day Count Validation
-     ↓
-Valid?
- ┌───┴───┐
- │       │
-Yes      No
- │       │
-Save    Retry
-```
-
-This provides a reliability layer between probabilistic LLM generation and deterministic application logic.
-
----
-
-## ⚠️ Current Limitations
-
-GeoTrip is currently a prototype and still has several limitations:
-
-- The travel knowledge base currently covers a limited number of destinations and is intended as a prototype dataset rather than a production-scale travel database.
-- Structured attraction data currently contains only a small number of representative destinations and attractions.
-- RAG retrieval quality depends on knowledge chunking and embedding quality.
-- Retrieval evaluation is currently lightweight and primarily based on manual inspection.
-- Weather risk thresholds are prototype rules rather than official travel-safety standards.
-- Version comparison currently relies primarily on normalized activity text matching.
-- Semantically similar but differently worded activities may therefore be classified as removed and added.
-- Weather forecasts are only available within the supported forecast window.
-- The current system focuses on itinerary planning rather than real-time booking.
-- External data sources may occasionally be unavailable or rate-limited.
-- GeoTrip has not yet been deployed as a production-scale public service.
-
-These limitations provide clear directions for future engineering improvements.
-
----
-
-## 🔮 Future Improvements
-
-Potential improvements include:
-
-- Expand destination coverage and structured attraction data
-- Build a larger retrieval evaluation dataset
-- Add retrieval metrics
-- Improve RAG chunking and ranking
-- Add reranking for retrieved knowledge
-- Improve semantic itinerary comparison using embeddings
-- Add map visualization
-- Add hotel and transportation data sources
-- Add stronger exception handling and observability
-- Cache external API and embedding results
-- Improve model and vector index caching in Docker
-- Deploy GeoTrip as a public web service
-
-These improvements are intentionally kept outside the current V1.0 scope so that the project remains focused on demonstrating a complete AI application engineering workflow.
-
----
-
-## 🎯 What GeoTrip Demonstrates
-
-GeoTrip is designed primarily as an AI application engineering project.
-
-The project demonstrates how multiple AI and traditional software components can be combined into one complete system:
-
-```text
-LLM Application Development
-          +
-RAG
-          +
-Vector Retrieval
-          +
-Structured Tool Data
-          +
-External API Integration
-          +
-Deterministic Decision Logic
-          +
-Dynamic Replanning
-          +
-Data Persistence
-          +
-Version Management
-          +
-REST API
-          +
-Web Frontend
-          +
-Testing
-          +
-Containerization
-```
-
-Rather than treating the LLM as the entire application, GeoTrip uses the LLM as one component inside a larger deterministic software system.
-
----
-
-## 📌 Project Status
-
-**GeoTrip V1.0 — Core workflow completed**
-
-Implemented:
-
-```text
-AI Trip Planning
-        +
-RAG Retrieval
-        +
-FAISS Vector Search
-        +
-Structured Places Retrieval
-        +
-Weather Integration
-        +
-Risk Evaluation
-        +
-Dynamic Replanning
-        +
-Version Management
-        +
-Version Comparison
-        +
-SQLite Persistence
-        +
-Pydantic Validation
-        +
-Streamlit UI
-        +
-FastAPI REST API
-        +
-Unit Tests
-        +
-Docker Deployment
-```
-
-The complete core workflow has been tested end-to-end:
-
-```text
-User Request
-     ↓
-Knowledge / Places Retrieval
-     ↓
-AI Planning
-     ↓
-Structured Validation
-     ↓
-Database Persistence
-     ↓
-Weather Risk Simulation
-     ↓
-Dynamic Replanning
-     ↓
-Version V2
-     ↓
-Version Comparison
-```
-
-GeoTrip V1.0 is currently being prepared as a portfolio project for AI application development.
-
----
-
-## 📄 License
-
-This project is currently intended for learning, experimentation, and portfolio demonstration purposes.
+当前验证：15 项测试通过。覆盖 Graph、工具、缺失信息、权限、Checkpoint 恢复、人工确认、幂等保存、模型路由、天气风险和版本比较。
+
+## 数据真实性
+
+- 天气只在 Open-Meteo 当前可预报范围内标记为实时。
+- FAISS 内容是静态知识库，不代表实时信息。
+- 预算是规划估算，不是报价。
+- 地图路线、交通和住宿服务未配置时返回不可用原因。
+- 当前知识库规模较小，新增目的地文档后需要重建索引。
+
+## 文档
+
+- [升级盘点](docs/UPGRADE_AUDIT.md)
+- [架构说明](docs/ARCHITECTURE.md)
+- [实施日志](docs/IMPLEMENTATION_LOG.md)
+- [学习指南](docs/LEARNING_GUIDE.md)
+- [V1 历史说明](docs/LEGACY_README.md)

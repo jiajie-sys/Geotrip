@@ -5,6 +5,12 @@ import requests
 import streamlit as st
 from datetime import date
 
+from agent_app import render_app
+
+
+render_app()
+st.stop()
+
 
 API_BASE_URL = os.getenv(
     "API_BASE_URL",

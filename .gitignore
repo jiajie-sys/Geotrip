@@ -3,6 +3,11 @@
 __pycache__/
 *.pyc
 data/geotrip.db
+data/geotrip.db-shm
+data/geotrip.db-wal
+data/agent_checkpoints.sqlite
+data/agent_checkpoints.sqlite-shm
+data/agent_checkpoints.sqlite-wal
 # Python
 __pycache__/
 *.pyc

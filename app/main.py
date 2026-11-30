@@ -318,3 +318,8 @@ def read_trip_version(
         )
 
     return result
+
+
+# GeoTrip V2 exports the new Agent application. The legacy route definitions
+# above remain importable only as migration reference and are not served.
+from app.agent_api import app as app

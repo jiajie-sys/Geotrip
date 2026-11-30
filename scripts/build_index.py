@@ -7,11 +7,11 @@ from app.rag.faiss_store import (
 def main():
     print("正在构建 GeoTrip FAISS 索引...")
 
-    index, chunks = build_faiss_index()
+    index, documents = build_faiss_index()
 
     save_faiss_index(
         index=index,
-        chunks=chunks
+        documents=documents
     )
 
     print(

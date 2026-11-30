@@ -1,32 +1,28 @@
-from pathlib import Path
 import json
 
 import faiss
 import numpy as np
 
-from app.rag.knowledge_loader import (
-    load_knowledge,
-    split_markdown_sections
-)
+from app.config import FAISS_DOCUMENTS_PATH, FAISS_INDEX_PATH
+from app.rag.knowledge_loader import load_knowledge_documents
 
 from app.rag.retriever import get_embedding
 
 
-INDEX_PATH = Path("data/faiss.index")
-CHUNKS_PATH = Path("data/faiss_chunks.json")
+INDEX_PATH = FAISS_INDEX_PATH
+CHUNKS_PATH = FAISS_DOCUMENTS_PATH
 
 
 def build_faiss_index():
-    content = load_knowledge()
-
-    chunks = split_markdown_sections(
-        content
-    )
+    documents = load_knowledge_documents()
 
     embeddings = [
-        get_embedding(chunk)
-        for chunk in chunks
+        get_embedding(document["text"])
+        for document in documents
     ]
+
+    if not embeddings:
+        raise ValueError("知识库为空，无法构建 FAISS 索引")
 
     vectors = np.array(
         embeddings,
@@ -47,14 +43,14 @@ def build_faiss_index():
         vectors
     )
 
-    return index, chunks
+    return index, documents
 
 
 
 def search_faiss(
     query: str,
     index,
-    chunks,
+    documents,
     top_k: int = 2
 ):
 
@@ -85,12 +81,17 @@ def search_faiss(
         indices[0]
     ):
 
-        if idx < len(chunks):
+        if 0 <= idx < len(documents):
+
+            document = documents[idx]
+            if isinstance(document, str):
+                document = {"text": document, "metadata": {}}
 
             results.append(
                 {
-                    "text": chunks[idx],
-                    "score": float(score)
+                    "text": document["text"],
+                    "score": float(score),
+                    "metadata": document.get("metadata", {}),
                 }
             )
 
@@ -101,7 +102,7 @@ def search_faiss(
 
 def save_faiss_index(
     index,
-    chunks
+    documents
 ):
 
     INDEX_PATH.parent.mkdir(
@@ -117,7 +118,7 @@ def save_faiss_index(
 
     CHUNKS_PATH.write_text(
         json.dumps(
-            chunks,
+            documents,
             ensure_ascii=False,
             indent=2
         ),
@@ -133,14 +134,19 @@ def load_faiss_index():
     )
 
 
-    chunks = json.loads(
+    documents = json.loads(
         CHUNKS_PATH.read_text(
             encoding="utf-8"
         )
     )
 
 
-    return index, chunks
+    if documents and isinstance(documents[0], str):
+        documents = [
+            {"text": text, "metadata": {"source": "legacy_faiss_chunks"}}
+            for text in documents
+        ]
+    return index, documents
 
 
 
@@ -149,13 +155,13 @@ def retrieve_faiss_context(
     top_k: int = 2
 ):
 
-    index, chunks = load_faiss_index()
+    index, documents = load_faiss_index()
 
 
     results = search_faiss(
         query=query,
         index=index,
-        chunks=chunks,
+        documents=documents,
         top_k=top_k
     )
 
@@ -167,3 +173,14 @@ def retrieve_faiss_context(
 
 
     return context
+
+
+def retrieve_travel_documents(query: str, top_k: int = 4) -> list[dict]:
+    """Return structured retrieval results including score and provenance."""
+    index, documents = load_faiss_index()
+    return search_faiss(
+        query=query,
+        index=index,
+        documents=documents,
+        top_k=max(1, min(top_k, 10)),
+    )

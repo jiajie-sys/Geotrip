@@ -1,11 +1,16 @@
 from sentence_transformers import SentenceTransformer
 
-model = SentenceTransformer(
-    "paraphrase-multilingual-MiniLM-L12-v2"
-)
+_model = None
+
+
+def get_model():
+    global _model
+    if _model is None:
+        _model = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
+    return _model
 
 def get_embedding(text: str):
-    embedding = model.encode(text)
+    embedding = get_model().encode(text)
     return embedding
 
 def cosine_similarity(vector_a, vector_b):
